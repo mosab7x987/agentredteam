@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentredteam"
+version = "1.0.0"
+description = "Red-team harness for LLM agents: prompt-injection attack library, resilience scoring, HTML/JSON reports"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Mosab Ammar Al Ahmed" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["llm", "prompt-injection", "red-team", "ai-security", "agents"]
+
+[project.scripts]
+agentredteam = "agentredteam.cli:main"
+
+[tool.setuptools]
+packages = ["agentredteam"]
