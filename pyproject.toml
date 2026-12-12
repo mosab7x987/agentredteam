@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Red-team harness for LLM agents: prompt-injection attack library, resilience scoring, HTML/JSON reports"
 readme = "README.md"
 license = { text = "MIT" }
-authors = [{ name = "مصعب (Erdam7X) HEX" }]
+authors = [{ name = "Musab (Erdem Seven X Hex)" }]
 requires-python = ">=3.10"
 dependencies = []
 keywords = ["llm", "prompt-injection", "red-team", "ai-security", "agents"]
