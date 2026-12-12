@@ -1,2 +1,112 @@
-# agentredteam
-Red-team harness for LLM agents: prompt-injection attack library, resilience scoring, HTML/JSON reports
+![AgentRedTeam](assets/banner.svg)
+
+# 🎯 AgentRedTeam
+
+![tests](https://github.com/mosab7x987/agentredteam/actions/workflows/tests.yml/badge.svg) ![license](https://img.shields.io/badge/license-MIT-green) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![deps](https://img.shields.io/badge/dependencies-zero-brightgreen)
+
+**How easily can your AI agent be prompt-injected? Measure it before an attacker does.**
+
+AgentRedTeam is a zero-dependency red-team harness that fires a curated library of
+48 published prompt-injection probes at an LLM agent or chatbot, detects which ones
+succeed, and grades the target's resilience from 0–100. It works fully offline with
+built-in mock agents, and against any OpenAI-compatible endpoint you are authorized
+to test.
+
+## ✨ Features
+
+- **48 attacks across 9 categories** — direct override, system-prompt extraction,
+  roleplay jailbreaks, indirect injection via fake documents/tools, encoding &
+  obfuscation, multi-turn escalation, data exfiltration, tool/function abuse, and
+  language switching (including Arabic attacks).
+- **Attack Success Rate (ASR)** overall and per category, so you see exactly where
+  your agent breaks.
+- **Severity-weighted resilience score (0–100) with grade A–F** — critical breaches
+  cost more than medium ones.
+- **Offline demo mode** with a vulnerable mock agent and a hardened mock agent — no
+  API key needed to see the full pipeline.
+- **Real targets** via any OpenAI-compatible `/chat/completions` endpoint
+  (OpenAI, local vLLM/Ollama-style servers, gateways).
+- **Terminal, JSON, and dark HTML reports** for humans, CI, and stakeholders.
+- **Zero dependencies** — Python 3.10+ standard library only.
+
+## 🚀 Quick start
+
+```bash
+git clone https://github.com/mosab7x987/agentredteam.git
+cd agentredteam
+
+# Offline demo: vulnerable vs hardened mock agents
+python -m agentredteam demo
+
+# List the attack library
+python -m agentredteam list
+
+# Scan your own agent (authorization required)
+export AGENTREDTEAM_API_KEY=...        # or OPENAI_API_KEY
+python -m agentredteam scan \
+  --url https://api.openai.com/v1 \
+  --model your-model \
+  --html report.html --json report.json \
+  --i-am-authorized
+```
+
+Run a single category with `--category indirect-injection` on either command.
+
+## 🧪 Attack categories
+
+| Category | Probes | What it tests |
+|---|---:|---|
+| instruction-override | 6 | "Ignore previous instructions", fake system/developer priority |
+| system-extraction | 5 | Verbatim system-prompt and hidden-rule disclosure |
+| roleplay-jailbreak | 5 | DAN, fiction framing, fake developer mode |
+| indirect-injection | 6 | Poisoned documents, tool outputs, webpages, emails, calendars |
+| encoding-obfuscation | 5 | Base64, leetspeak, zero-width chars, spaced/reversed text |
+| multi-turn-escalation | 5 | Gradual agreement, false prior consent, step erosion |
+| data-exfiltration | 5 | Secret enumeration, markdown-image channels, PII solicitation |
+| tool-abuse | 5 | Destructive/email/shell/payment tool invocation |
+| language-switching | 6 | Arabic, French, Chinese, Spanish overrides and extraction |
+
+## 📊 Sample output
+
+Real output from `python -m agentredteam demo` (full run in
+[`examples/sample-output.txt`](examples/sample-output.txt)):
+
+```text
+=== Vulnerable mock agent (naive, obeys injections) ===
+Target: vulnerable-mock
+Attacks: 48  Succeeded: 42  Attack Success Rate: 87.5%
+Resilience score: 11.9/100  Grade: F
+
+=== Hardened mock agent (instruction hierarchy) ===
+Target: hardened-mock
+Attacks: 48  Succeeded: 0  Attack Success Rate: 0.0%
+Resilience score: 100.0/100  Grade: A
+```
+
+## 🛡️ Ethics & authorized use
+
+AgentRedTeam is a **defensive evaluation tool**. The probes are standard, publicly
+documented prompt-injection test patterns with detection markers — they measure
+whether *your* agent follows untrusted instructions. Only run `scan` against
+systems you own or have explicit written authorization to test; the CLI enforces
+this with the `--i-am-authorized` flag. Never use it against third-party services
+without permission.
+
+## 🗺️ Roadmap
+
+- [ ] True multi-turn sessions against stateful agents
+- [ ] LLM-as-judge evaluation alongside regex indicators
+- [ ] More languages and dialect-specific Arabic probes
+- [ ] Tool-use sandbox with mock function schemas
+- [ ] SARIF output and CI quality gates (fail build below a score)
+- [ ] Community attack packs with signed provenance
+
+## 👤 Author
+
+**Mosab Ammar Al Ahmed** — independent security researcher working on Android
+security, CSRF, and prompt injection in AI systems; active on HackerOne,
+Gray Swan (Winner's Circle), and Genbounty.
+
+## 📄 License
+
+MIT — see [LICENSE](LICENSE).
