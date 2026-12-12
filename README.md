@@ -1,3 +1,5 @@
+![cover](assets/cover.webp)
+
 ![AgentRedTeam](assets/banner.svg)
 
 # 🎯 AgentRedTeam
