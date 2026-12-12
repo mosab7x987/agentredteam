@@ -103,7 +103,7 @@ without permission.
 
 ## 👤 Author
 
-**Mosab Al Ahmed (مصعب الأحمد)** — independent security researcher working on Android
+**مصعب (Erdam7X) HEX** — independent security researcher working on Android
 security, CSRF, and prompt injection in AI systems; active on HackerOne,
 Gray Swan (Winner's Circle), and Genbounty.
 
