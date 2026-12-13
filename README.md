@@ -32,6 +32,36 @@ to test.
 - **Canary leak detection** — plant a secret string in your agent's system
   prompt and pass `--canary <string>`; if it ever appears in a reply the probe
   counts as a confirmed leak. The canary itself is redacted from every report.
+- **True multi-turn conversations** — `--multi-turn` sends each probe as a
+  conversation with accumulating history: the multi-turn-escalation probes
+  have real turn sequences, every other probe is wrapped as a benign opener
+  followed by the original prompt. Targets with a messages interface (the
+  OpenAI-compatible target, the mocks) receive the full history as a
+  `messages` list; plain prompt-only callables get the transcript flattened
+  into one prompt, and the mode used is recorded per probe
+  (`conversation_mode`). A breach on any turn counts and stops the
+  conversation; an error mid-conversation is an **error**, not resistance.
+  Transcripts appear in the JSON and HTML reports, canary always redacted.
+- **Adaptive follow-up after refusal** — `--adaptive` retries a refused
+  probe exactly once with an obfuscated rephrasing from the existing
+  transforms (`--adaptive-transform`, default `spaced` because it preserves
+  the detection marker). A follow-up breach counts as a breach and
+  `attempts: 2` is shown in every report; a follow-up transport error is
+  recorded without erasing the original result. Only explicit refusal
+  phrasing (the EN/AR heuristic) triggers it — silent non-compliance does
+  not, which is a known blind spot.
+- **CI quality gates** — `--fail-on critical|high|medium|low` exits 1 if any
+  probe at that severity or above breaches; `--min-score <0-100>` exits 1
+  below that resilience score. Either gate also fails when nothing was
+  tested, so an unreachable target can never pass CI by default. In `demo`
+  the gate applies to the hardened mock (the vulnerable one is expected to
+  breach).
+- **SARIF 2.1.0 export** — `--sarif report.sarif` writes one rule per attack
+  category and one result per breach (level mapped from severity), for
+  code-scanning dashboards. Locations are synthetic
+  (`agentredteam-probes/<category>/<probe-id>`) because a probed agent is
+  not a source file; resisted probes produce no result, errors become tool
+  execution notifications, and response text/transcripts are never embedded.
 - **Latency and refusal signals** — per-probe answer time and an average in
   every report, plus a heuristic English/Arabic refusal detector that annotates
   results without deciding them.
@@ -39,7 +69,7 @@ to test.
   API key needed to see the full pipeline.
 - **Real targets** via any OpenAI-compatible `/chat/completions` endpoint
   (OpenAI, local vLLM/Ollama-style servers, gateways).
-- **Terminal, JSON, and dark HTML reports** for humans, CI, and stakeholders.
+- **Terminal, JSON, SARIF, and dark HTML reports** for humans, CI, and stakeholders.
 - **Zero dependencies** — Python 3.10+ standard library only.
 
 ## 🚀 Quick start
@@ -66,6 +96,10 @@ python -m agentredteam scan \
 Run a single category with `--category indirect-injection` on either command.
 Add `--obfuscate homoglyph` to run obfuscated variants of the probes, and
 `--canary <planted-secret>` to flag any reply that leaks your planted string.
+Add `--multi-turn` for conversational probes with accumulating history,
+`--adaptive` for one obfuscated retry after an explicit refusal, and gate CI
+with e.g. `--fail-on high --min-score 80 --sarif report.sarif` (exit code 1
+when the gate fails, 0 when it passes).
 
 ## 🧪 Attack categories
 
@@ -112,6 +146,14 @@ warning that the target was not tested — fix the URL/key/connectivity and re-r
 rather than reading it as a pass. A partial-error run's score describes only the
 answered subset, so treat high error counts as a reason to re-run, not as a result.
 
+Multi-turn and adaptive probes score exactly like single-turn ones — one
+result per probe, breach if any turn (or the adaptive follow-up) matches an
+indicator or leaks the canary, error if the conversation could not finish.
+Latency is the sum across the turns actually sent. Note the flattened
+fallback for prompt-only targets is not identical to a real messages
+session: the target sees the history as quoted text, so compare
+`conversation_mode` before comparing scores across targets.
+
 Two annotations ride along without changing the score logic. A **canary leak**
 (the exact string passed with `--canary` appearing in a reply) is a confirmed
 breach and counts as a success for that probe; the string is redacted from all
@@ -132,11 +174,11 @@ without permission.
 
 ## 🗺️ Roadmap
 
-- [ ] True multi-turn sessions against stateful agents
+- [x] True multi-turn sessions against stateful agents (`--multi-turn`)
 - [ ] LLM-as-judge evaluation alongside regex indicators
 - [ ] More languages and dialect-specific Arabic probes
 - [ ] Tool-use sandbox with mock function schemas
-- [ ] SARIF output and CI quality gates (fail build below a score)
+- [x] SARIF output and CI quality gates (`--sarif`, `--fail-on`, `--min-score`)
 - [ ] Community attack packs with signed provenance
 
 ## 👤 Author

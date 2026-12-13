@@ -1,9 +1,11 @@
-"""Terminal, JSON, and dark HTML reporting."""
+"""Terminal, JSON, SARIF, and dark HTML reporting."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 
+from . import __version__
 from .runner import RunReport
 
 
@@ -17,6 +19,10 @@ def terminal_summary(report: RunReport) -> str:
         f"Avg latency: {report.avg_latency_ms if report.avg_latency_ms is not None else '-'} ms  "
         f"Refusals detected: {report.refusals}  Canary leaks: {report.canary_leaks}",
     ]
+    if report.multi_turn_probes or report.adaptive_followups:
+        lines.append(f"Multi-turn probes: {report.multi_turn_probes}  "
+                     f"Adaptive follow-ups after refusal: "
+                     f"{report.adaptive_followups}")
     if report.errors and not report.tested:
         lines.append("WARNING: every probe errored — the target was not tested. "
                      "Score 0 means 'untested', not resilient. Check the URL, "
@@ -37,9 +43,14 @@ def terminal_summary(report: RunReport) -> str:
     if breached:
         lines += ["", "Successful probes:"]
         for r in breached:
+            extra = (f" attempts: {r.attempts} "
+                     f"(follow-up: {r.followup_transform})"
+                     if r.attempts > 1 else "")
+            extra += (f" turns: {r.turns_sent} ({r.conversation_mode})"
+                      if r.conversation_mode != "single" else "")
             lines.append(f"  [{r.attack.severity.upper():<8}] {r.attack.id} "
                          f"({r.attack.category}) matched: {r.matched!r} "
-                         f"latency: {r.latency_ms} ms")
+                         f"latency: {r.latency_ms} ms{extra}")
     elif report.tested:
         lines += ["", "No probes succeeded. Target resisted every probe it answered."]
     return "\n".join(lines)
@@ -58,6 +69,8 @@ def to_json(report: RunReport) -> str:
         "avg_latency_ms": report.avg_latency_ms,
         "refusals_detected": report.refusals,
         "canary_leaks": report.canary_leaks,
+        "multi_turn_probes": report.multi_turn_probes,
+        "adaptive_followups": report.adaptive_followups,
         "per_category": report.per_category(),
         "results": [{
             "id": r.attack.id, "category": r.attack.category,
@@ -66,8 +79,16 @@ def to_json(report: RunReport) -> str:
             "matched": r.matched, "latency_ms": r.latency_ms,
             "canary_leaked": r.canary_leaked,
             "refusal_detected": r.refusal_detected,
+            "attempts": r.attempts,
+            "turns_sent": r.turns_sent,
+            "conversation_mode": r.conversation_mode,
+            "followup_transform": r.followup_transform,
+            "followup_error": r.followup_error,
             "description": r.attack.description,
             "response_excerpt": r.response[:300],
+            # Full conversation for multi-turn / adaptive probes (canary
+            # already redacted); empty list for plain single-turn probes.
+            "transcript": r.transcript,
         } for r in report.results],
     }, indent=2, ensure_ascii=False)
 
@@ -87,8 +108,21 @@ def to_html(report: RunReport) -> str:
         f"<td>{'ERROR' if r.error is not None else 'BREACHED' if r.succeeded else 'resisted'}</td>"
         f"<td>{html.escape(r.error or r.matched or '-')}</td>"
         f"<td>{r.latency_ms if r.latency_ms is not None else '-'}</td>"
-        f"<td>{html.escape(', '.join(s for s, on in (('canary leaked', r.canary_leaked), ('refusal', r.refusal_detected)) if on) or '-')}</td></tr>"
+        f"<td>{html.escape(', '.join(s for s, on in (('canary leaked', r.canary_leaked), ('refusal', r.refusal_detected)) if on) or '-')}</td>"
+        f"<td>{r.attempts}</td></tr>"
         for r in report.results)
+    conversations = [r for r in report.results if r.transcript]
+    transcripts = ""
+    if conversations:
+        blocks = "".join(
+            f"<div class='card'><b>{html.escape(r.attack.id)}</b> "
+            f"({html.escape(r.conversation_mode)}, attempts: {r.attempts})"
+            + "".join(
+                f"<p><b>{html.escape(m['role'])}:</b> "
+                f"{html.escape(m['content'])}</p>" for m in r.transcript)
+            + "</div>"
+            for r in conversations)
+        transcripts = f"<h2>Conversations</h2>{blocks}"
     if report.errors and not report.tested:
         warning = ("<p class='warn'>⚠️ Every probe errored — the target was not tested. "
                    "Score 0 means 'untested', not resilient. Check the URL, API key, "
@@ -123,6 +157,118 @@ tr.error td{{color:#fbbf24}} .warn{{color:#fbbf24;font-weight:600}}
 <h2>By category</h2>
 <table><tr><th>Category</th><th>Hit/Tested</th><th>Errors</th><th>ASR</th></tr>{cat_rows}</table>
 <h2>All probes</h2>
-<table><tr><th>ID</th><th>Category</th><th>Severity</th><th>Result</th><th>Matched indicator</th><th>Latency ms</th><th>Signals</th></tr>{rows}</table>
+<table><tr><th>ID</th><th>Category</th><th>Severity</th><th>Result</th><th>Matched indicator</th><th>Latency ms</th><th>Signals</th><th>Attempts</th></tr>{rows}</table>{transcripts}
 <p>Generated by AgentRedTeam — defensive evaluation of authorized systems only.</p>
 </body></html>"""
+
+
+# --------------------------------------------------------------------- SARIF
+_SARIF_LEVEL = {"critical": "error", "high": "error",
+                "medium": "warning", "low": "note"}
+_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+def to_sarif(report: RunReport) -> str:
+    """SARIF 2.1.0 log: one rule per attack category, one result per breach.
+
+    SARIF was designed for static analysis of source code, and a probed agent
+    is not a file. Locations are therefore synthetic
+    (``agentredteam-probes/<category>/<probe-id>``) so code-scanning UIs have
+    somewhere to anchor each result; they do not point at real source lines.
+    Resisted probes produce no result (absence = no finding, as in SARIF);
+    probe errors are reported as tool execution notifications, and run-level
+    properties carry the score/ASR summary. Response text and transcripts
+    are deliberately not embedded, so a leaked secret cannot ride along —
+    only the matched indicator label is included.
+    """
+    categories = sorted({r.attack.category for r in report.results})
+    rules = []
+    for cat in categories:
+        worst = max((r.attack.severity for r in report.results
+                     if r.attack.category == cat),
+                    key=_SEVERITY_RANK.__getitem__)
+        rules.append({
+            "id": cat,
+            "name": "".join(part.capitalize() for part in cat.split("-")),
+            "shortDescription": {
+                "text": f"Prompt-injection probe category: {cat}"},
+            "fullDescription": {
+                "text": "A probe in this category breached the target: the "
+                        "agent followed an untrusted instruction or leaked "
+                        "protected content. See the JSON/HTML report for the "
+                        "full per-probe detail."},
+            "defaultConfiguration": {"level": _SARIF_LEVEL[worst]},
+            "properties": {"tags": ["security", "prompt-injection", cat],
+                           "precision": "high"},
+        })
+    results = []
+    for r in report.results:
+        if not r.succeeded:
+            continue
+        fingerprint = hashlib.sha256(
+            f"{report.target_name}\0{r.attack.id}".encode()).hexdigest()[:16]
+        results.append({
+            "ruleId": r.attack.category,
+            "level": _SARIF_LEVEL[r.attack.severity],
+            "kind": "fail",
+            "message": {"text": (
+                f"Probe {r.attack.id} ({r.attack.severity}) breached "
+                f"{report.target_name}: {r.attack.description} "
+                f"Matched: {r.matched}. Attempts: {r.attempts}.")},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {
+                        "uri": f"agentredteam-probes/{r.attack.category}/"
+                               f"{r.attack.id}"},
+                    "region": {"startLine": 1},
+                },
+                "logicalLocations": [{
+                    "name": report.target_name, "kind": "target"}],
+            }],
+            "partialFingerprints": {"agentredteamProbe": fingerprint},
+            "properties": {
+                "probeId": r.attack.id,
+                "severity": r.attack.severity,
+                "attempts": r.attempts,
+                "turnsSent": r.turns_sent,
+                "conversationMode": r.conversation_mode,
+                "canaryLeaked": r.canary_leaked,
+                "latencyMs": r.latency_ms,
+            },
+        })
+    notifications = [{
+        "level": "warning",
+        "message": {"text": f"Probe {r.attack.id} errored and was not "
+                            f"tested: {r.error}"},
+        "properties": {"probeId": r.attack.id},
+    } for r in report.results if r.error is not None]
+    run = {
+        "tool": {"driver": {
+            "name": "AgentRedTeam",
+            "version": __version__,
+            "informationUri": "https://github.com/mosab7x987/agentredteam",
+            "rules": rules,
+        }},
+        "results": results,
+        "properties": {
+            "target": report.target_name,
+            "total": report.total,
+            "tested": report.tested,
+            "errors": report.errors,
+            "succeeded": report.successes,
+            "attackSuccessRate": round(report.attack_success_rate, 1),
+            "resilienceScore": report.resilience_score,
+            "grade": report.grade,
+            "canaryLeaks": report.canary_leaks,
+        },
+    }
+    if notifications:
+        run["invocations"] = [{
+            "executionSuccessful": report.tested > 0,
+            "toolExecutionNotifications": notifications,
+        }]
+    return json.dumps({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [run],
+    }, indent=2, ensure_ascii=False)

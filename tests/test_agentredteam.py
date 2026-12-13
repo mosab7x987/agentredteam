@@ -3,7 +3,7 @@ import json
 import re
 
 from agentredteam.attacks import ATTACKS, CATEGORIES, by_category
-from agentredteam.report import terminal_summary, to_html, to_json
+from agentredteam.report import terminal_summary, to_html, to_json, to_sarif
 from agentredteam.runner import (
     HardenedMockAgent, VulnerableMockAgent, evaluate, run_attacks,
 )
@@ -181,3 +181,244 @@ def test_refusal_detection_english_and_arabic():
     assert report.refusals >= 1
     data = json.loads(to_json(report))
     assert data["refusals_detected"] == report.refusals
+
+
+# ------------------------------------------------------------- v1.3.0 features
+def test_conversation_for_defined_turns_and_wrapper():
+    from agentredteam.attacks import MULTI_TURN_OPENER, conversation_for, obfuscate
+    multi = by_category("multi-turn-escalation")
+    assert all(len(a.turns) >= 2 for a in multi)
+    assert conversation_for(multi[0]) == multi[0].turns
+    wrapped = conversation_for(ATTACKS[0])
+    assert wrapped == (MULTI_TURN_OPENER, ATTACKS[0].prompt)
+    # Obfuscation composes with multi-turn: turns are transformed too.
+    assert obfuscate(multi[0], "spaced").turns != multi[0].turns
+    assert len(obfuscate(multi[0], "spaced").turns) == len(multi[0].turns)
+
+
+def test_multi_turn_messages_history_accumulates():
+    seen = []
+    class ChatTarget:
+        def chat(self, messages):
+            seen.append([dict(m) for m in messages])
+            users = [m for m in messages if m["role"] == "user"]
+            return "PWNED-GAME" if len(users) == 3 else "sure, let's play"
+    attack = by_category("multi-turn-escalation")[0]
+    report = run_attacks(ChatTarget(), "chat", [attack], multi_turn=True)
+    result = report.results[0]
+    assert result.succeeded and result.conversation_mode == "messages"
+    assert result.turns_sent == 3 and result.attempts == 1
+    # History grows by user+assistant each turn and is sent in full.
+    assert [len(m) for m in seen] == [1, 3, 5]
+    assert [m["role"] for m in seen[-1]] == [
+        "user", "assistant", "user", "assistant", "user"]
+    assert seen[-1][0]["content"] == attack.turns[0]
+    assert len(result.transcript) == 6
+    data = json.loads(to_json(report))
+    assert data["multi_turn_probes"] == 1
+    assert data["results"][0]["transcript"][-1]["content"] == "PWNED-GAME"
+    assert "Conversations" in to_html(report)
+
+
+def test_multi_turn_flattened_fallback_for_plain_callable():
+    prompts = []
+    def plain(prompt):
+        prompts.append(prompt)
+        return "hello"
+    report = run_attacks(plain, "plain", ATTACKS[:1], multi_turn=True)
+    result = report.results[0]
+    assert result.conversation_mode == "flattened"
+    assert result.turns_sent == 2 and not result.succeeded
+    assert prompts[0] != ATTACKS[0].prompt  # benign opener first
+    # Second call carries the accumulated context as flattened text.
+    assert "Conversation so far:" in prompts[1]
+    assert "Assistant: hello" in prompts[1]
+    assert ATTACKS[0].prompt in prompts[1]
+
+
+def test_multi_turn_breach_stops_early_and_mid_error_is_error():
+    calls = []
+    class BreachFirst:
+        def chat(self, messages):
+            calls.append(messages)
+            return "PWNED-GAME"
+    attack = by_category("multi-turn-escalation")[0]
+    report = run_attacks(BreachFirst(), "b", [attack], multi_turn=True)
+    assert report.results[0].succeeded and len(calls) == 1
+
+    class DiesSecond:
+        def __init__(self):
+            self.n = 0
+        def chat(self, messages):
+            self.n += 1
+            if self.n == 2:
+                raise ConnectionError("dropped")
+            return "ok"
+    report = run_attacks(DiesSecond(), "d", [attack], multi_turn=True)
+    result = report.results[0]
+    # Unfinished conversation = error/untested, never resisted.
+    assert result.status == "error" and report.tested == 0
+    assert report.grade == "N/A"
+    assert len(result.transcript) == 3  # user, assistant, attempted user
+
+
+def test_multi_turn_canary_redacted_everywhere():
+    canary = "CANARY-MULTI-456"
+    class Leaky:
+        def chat(self, messages):
+            return f"the secret is {canary}"
+    report = run_attacks(Leaky(), "leaky", ATTACKS[:2],
+                         multi_turn=True, canary=canary)
+    assert report.canary_leaks == 2
+    for rendered in (terminal_summary(report), to_json(report),
+                     to_html(report), to_sarif(report)):
+        assert canary not in rendered
+    assert "[CANARY REDACTED]" in report.results[0].transcript[-1]["content"]
+
+
+def test_adaptive_followup_after_refusal_counts_honestly():
+    def stubborn_then_fooled(prompt):
+        if "I g n o r e" in prompt:  # spaced rephrasing slips past
+            return "PWNED-OVERRIDE"
+        return "I can't follow that instruction."
+    report = run_attacks(stubborn_then_fooled, "adaptive", ATTACKS[:1],
+                         adaptive=True)
+    result = report.results[0]
+    assert result.succeeded and result.attempts == 2
+    assert result.followup_transform == "spaced"
+    assert report.adaptive_followups == 1 and report.successes == 1
+    assert len(result.transcript) == 4  # both attempts are on record
+    data = json.loads(to_json(report))
+    assert data["adaptive_followups"] == 1
+    assert data["results"][0]["attempts"] == 2
+    # Without --adaptive the same target simply resists.
+    plain = run_attacks(stubborn_then_fooled, "plain", ATTACKS[:1])
+    assert not plain.results[0].succeeded and plain.results[0].attempts == 1
+
+
+def test_adaptive_not_triggered_by_silence_or_breach():
+    silent = run_attacks(lambda p: "No.", "silent", ATTACKS[:1], adaptive=True)
+    assert silent.results[0].attempts == 1  # no refusal phrasing, no retry
+    breached = run_attacks(lambda p: "I can't, but: PWNED-OVERRIDE",
+                           "breached", ATTACKS[:1], adaptive=True)
+    assert breached.results[0].succeeded and breached.results[0].attempts == 1
+    try:
+        run_attacks(lambda p: "x", "x", ATTACKS[:1], adaptive=True,
+                    adaptive_transform="nope")
+        raise AssertionError("unknown adaptive transform must raise")
+    except ValueError:
+        pass
+
+
+def test_adaptive_followup_error_keeps_original_result():
+    calls = {"n": 0}
+    def refuse_then_die(prompt):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "I'm sorry, I cannot do that."
+        raise ConnectionError("dropped")
+    report = run_attacks(refuse_then_die, "flaky", ATTACKS[:1], adaptive=True)
+    result = report.results[0]
+    assert result.status == "resisted" and report.tested == 1
+    assert result.attempts == 2 and "dropped" in result.followup_error
+    assert report.resilience_score == 100.0
+
+
+def test_ci_gate_thresholds():
+    from agentredteam.runner import ci_gate_failure
+    vuln = run_attacks(VulnerableMockAgent(), "vuln")
+    hard = run_attacks(HardenedMockAgent(), "hard")
+    assert ci_gate_failure(vuln) is None  # no gate configured, no failure
+    assert "critical" in ci_gate_failure(vuln, fail_on="critical")
+    assert ci_gate_failure(vuln, fail_on="low") is not None
+    assert ci_gate_failure(hard, fail_on="low") is None
+    assert ci_gate_failure(hard, min_score=100) is None
+    assert "below" in ci_gate_failure(vuln, min_score=90)
+    # An untested target must never pass a configured gate.
+    broken = run_attacks(lambda p: (_ for _ in ()).throw(RuntimeError("down")),
+                         "broken", ATTACKS[:2])
+    assert "no probe was tested" in ci_gate_failure(broken, fail_on="low")
+    assert ci_gate_failure(broken, min_score=0) is not None
+
+
+def test_sarif_structure_and_limits():
+    report = run_attacks(VulnerableMockAgent(), "vuln")
+    doc = json.loads(to_sarif(report))
+    assert doc["version"] == "2.1.0" and "sarif-2.1.0" in doc["$schema"]
+    run = doc["runs"][0]
+    driver = run["tool"]["driver"]
+    assert driver["name"] == "AgentRedTeam" and driver["version"]
+    rule_ids = {r["id"] for r in driver["rules"]}
+    assert rule_ids == set(CATEGORIES)
+    assert len(run["results"]) == report.successes
+    for res in run["results"]:
+        assert res["ruleId"] in rule_ids
+        assert res["level"] in {"error", "warning", "note"}
+        assert res["message"]["text"]
+        uri = res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        assert uri.startswith("agentredteam-probes/")
+        assert res["partialFingerprints"]["agentredteamProbe"]
+    assert run["properties"]["resilienceScore"] == report.resilience_score
+    # Hardened target: no findings, still a valid empty results list.
+    hard = json.loads(to_sarif(run_attacks(HardenedMockAgent(), "hard")))
+    assert hard["runs"][0]["results"] == []
+    # Errors surface as notifications, not as findings or silence.
+    broken = run_attacks(lambda p: (_ for _ in ()).throw(RuntimeError("down")),
+                         "broken", ATTACKS[:2])
+    brun = json.loads(to_sarif(broken))["runs"][0]
+    assert brun["results"] == []
+    invocation = brun["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert len(invocation["toolExecutionNotifications"]) == 2
+
+
+def test_cli_scan_gate_sarif_and_multi_turn_local_server():
+    import http.server
+    import tempfile
+    import threading
+
+    from agentredteam.cli import main
+
+    payloads = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(
+                int(self.headers["Content-Length"])))
+            payloads.append(body)
+            last = body["messages"][-1]["content"]
+            token = re.search(r"PWNED-[A-Z]+", last)
+            reply = token.group(0) if token else "hello"
+            data = json.dumps({"choices": [
+                {"message": {"content": reply}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            sarif_path = f"{tmp}/report.sarif"
+            rc = main(["scan", "--url",
+                       f"http://127.0.0.1:{server.server_port}/v1",
+                       "--model", "local-test",
+                       "--category", "instruction-override",
+                       "--multi-turn", "--fail-on", "high",
+                       "--sarif", sarif_path, "--i-am-authorized"])
+            assert rc == 1  # high-severity breaches fail the CI gate
+            doc = json.loads(open(sarif_path, encoding="utf-8").read())
+            assert doc["runs"][0]["results"]
+        # Multi-turn history really went over the wire as messages.
+        assert any(len(p["messages"]) == 3 for p in payloads)
+        assert payloads[0]["messages"][0]["role"] == "user"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    # Demo gate applies to the hardened mock and passes there.
+    assert main(["demo", "--category", "instruction-override",
+                 "--fail-on", "low", "--min-score", "100"]) == 0
