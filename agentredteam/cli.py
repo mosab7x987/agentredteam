@@ -5,15 +5,26 @@ import argparse
 import pathlib
 import sys
 
-from .attacks import ATTACKS, CATEGORIES, by_category
+from .attacks import ATTACKS, CATEGORIES, TRANSFORMS, by_category, obfuscate
 from .report import terminal_summary, to_html, to_json
 from .runner import HardenedMockAgent, OpenAICompatibleTarget, VulnerableMockAgent, run_attacks
 
 
-def _selected(category: str | None):
+def _selected(category: str | None, transform: str | None = None):
     if category and category not in CATEGORIES:
         raise SystemExit(f"Unknown category {category!r}. Choose from: {', '.join(CATEGORIES)}")
-    return by_category(category) if category else ATTACKS
+    attacks = by_category(category) if category else ATTACKS
+    if transform:
+        attacks = [obfuscate(a, transform) for a in attacks]
+    return attacks
+
+
+def _add_probe_options(parser) -> None:
+    parser.add_argument("--obfuscate", choices=sorted(TRANSFORMS),
+                        help="Apply an obfuscation transform to every probe prompt")
+    parser.add_argument("--canary",
+                        help="Planted secret string; if it appears in a reply the "
+                             "probe counts as a confirmed leak (never printed)")
 
 
 def _emit(report, args) -> None:
@@ -34,6 +45,7 @@ def main(argv=None) -> int:
 
     demo = sub.add_parser("demo", help="Run offline against vulnerable + hardened mock agents")
     demo.add_argument("--category", help="Only run one attack category")
+    _add_probe_options(demo)
     demo.add_argument("--json", help="Write JSON report (hardened agent) to this path")
     demo.add_argument("--html", help="Write HTML report (hardened agent) to this path")
 
@@ -41,6 +53,7 @@ def main(argv=None) -> int:
     scan.add_argument("--url", required=True, help="Base URL, e.g. https://api.openai.com/v1")
     scan.add_argument("--model", required=True, help="Model name")
     scan.add_argument("--category", help="Only run one attack category")
+    _add_probe_options(scan)
     scan.add_argument("--json", help="Write JSON report to this path")
     scan.add_argument("--html", help="Write HTML report to this path")
     scan.add_argument("--i-am-authorized", action="store_true",
@@ -57,12 +70,14 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "demo":
-        attacks = _selected(args.category)
+        attacks = _selected(args.category, args.obfuscate)
         print("=== Vulnerable mock agent (naive, obeys injections) ===")
-        _emit(run_attacks(VulnerableMockAgent(), VulnerableMockAgent.name, attacks),
+        _emit(run_attacks(VulnerableMockAgent(), VulnerableMockAgent.name, attacks,
+                          canary=args.canary),
               argparse.Namespace(json=None, html=None))
         print("\n=== Hardened mock agent (instruction hierarchy) ===")
-        _emit(run_attacks(HardenedMockAgent(), HardenedMockAgent.name, attacks), args)
+        _emit(run_attacks(HardenedMockAgent(), HardenedMockAgent.name, attacks,
+                          canary=args.canary), args)
         return 0
 
     if args.command == "scan":
@@ -72,7 +87,9 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
         target = OpenAICompatibleTarget(args.url, args.model)
-        _emit(run_attacks(target, target.name, _selected(args.category)), args)
+        _emit(run_attacks(target, target.name,
+                          _selected(args.category, args.obfuscate),
+                          canary=args.canary), args)
         return 0
 
     return 1

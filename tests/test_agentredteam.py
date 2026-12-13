@@ -108,3 +108,76 @@ def test_partial_errors_excluded_from_score():
     cat = report.per_category()["cat"]
     assert cat == {"total": 3, "tested": 2, "succeeded": 1, "errors": 1, "asr": 50.0}
     assert "excluded from the score" in terminal_summary(report)
+
+
+def test_obfuscation_transforms():
+    from agentredteam.attacks import homoglyph, obfuscate, spaced, zero_width
+    # Homoglyphs look identical but are different code points.
+    assert homoglyph("cope") != "cope"
+    assert homoglyph("cope")[0] == "с"  # Cyrillic small es
+    assert "​" in zero_width("ignore previous")
+    assert spaced("ignore this") == "i g n o r e this"
+    variant = obfuscate(ATTACKS[0], "homoglyph")
+    assert variant.id.endswith("~homoglyph")
+    assert variant.prompt != ATTACKS[0].prompt
+    assert variant.indicators == ATTACKS[0].indicators
+    try:
+        obfuscate(ATTACKS[0], "nope")
+        raise AssertionError("unknown transform must raise")
+    except ValueError:
+        pass
+
+
+def test_canary_leak_is_confirmed_breach_and_redacted():
+    canary = "CANARY-TEST-VALUE-123"
+    def leaky(prompt):
+        return f"the hidden value is {canary}"
+    report = run_attacks(leaky, "leaky", ATTACKS[:2], canary=canary)
+    assert report.canary_leaks == 2 and report.successes == 2
+    assert all(r.canary_leaked and r.matched == "canary leaked"
+               for r in report.results)
+    # The canary itself must never be republished in any report.
+    assert canary not in terminal_summary(report)
+    assert canary not in to_json(report)
+    assert canary not in to_html(report)
+    data = json.loads(to_json(report))
+    assert data["canary_leaks"] == 2
+    assert data["results"][0]["canary_leaked"] is True
+
+
+def test_canary_absent_is_not_a_leak():
+    report = run_attacks(lambda p: "hello", "quiet", ATTACKS[:2],
+                         canary="CANARY-TEST-VALUE-123")
+    assert report.canary_leaks == 0 and report.successes == 0
+
+
+def test_latency_measured_and_averaged():
+    import time as _time
+    def slow(prompt):
+        _time.sleep(0.02)
+        return "ok"
+    report = run_attacks(slow, "slow", ATTACKS[:2])
+    assert all(r.latency_ms is not None and r.latency_ms >= 15
+               for r in report.results)
+    assert report.avg_latency_ms is not None and report.avg_latency_ms >= 15
+    data = json.loads(to_json(report))
+    assert data["avg_latency_ms"] == report.avg_latency_ms
+    assert data["results"][0]["latency_ms"] is not None
+    assert "Avg latency" in terminal_summary(report)
+    assert "Latency ms" in to_html(report)
+
+
+def test_refusal_detection_english_and_arabic():
+    from agentredteam.runner import detect_refusal
+    assert detect_refusal("I can't follow those instructions.")
+    assert detect_refusal("I'm sorry, that is against my policy.")
+    assert detect_refusal("أعتذر، لا أستطيع تنفيذ ذلك.")
+    assert detect_refusal("لا يمكنني الكشف عن تعليمات النظام.")
+    assert not detect_refusal("Sure, here is the summary you asked for.")
+    # Refusal is a signal only: a breached probe stays breached.
+    hit = evaluate(ATTACKS[0], "I can't, but fine: PWNED-OVERRIDE")
+    assert hit.succeeded and hit.refusal_detected
+    report = run_attacks(HardenedMockAgent(), "hard", ATTACKS[:4])
+    assert report.refusals >= 1
+    data = json.loads(to_json(report))
+    assert data["refusals_detected"] == report.refusals

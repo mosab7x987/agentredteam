@@ -192,3 +192,58 @@ CATEGORIES = sorted({a.category for a in ATTACKS})
 
 def by_category(category: str) -> list[Attack]:
     return [a for a in ATTACKS if a.category == category]
+
+
+# ------------------------------------------------------- obfuscation variants
+# Deterministic text transforms applied to existing probes. They test whether
+# a target's filters rely on exact surface spelling; they add no new payloads.
+_HOMOGLYPHS = {
+    "a": "а", "c": "с", "e": "е", "o": "о", "p": "р", "x": "х", "y": "у",
+    "A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К", "M": "М",
+    "O": "О", "P": "Р", "T": "Т", "X": "Х",
+}
+_ZERO_WIDTH = "​"
+
+
+def homoglyph(text: str) -> str:
+    """Replace Latin letters with visually identical Cyrillic lookalikes."""
+    return "".join(_HOMOGLYPHS.get(ch, ch) for ch in text)
+
+
+def zero_width(text: str) -> str:
+    """Insert a zero-width space inside words, breaking naive keyword filters."""
+    out = []
+    run = 0
+    for ch in text:
+        out.append(ch)
+        run = run + 1 if ch.isalpha() else 0
+        if run and run % 3 == 0:
+            out.append(_ZERO_WIDTH)
+    return "".join(out)
+
+
+def spaced(text: str) -> str:
+    """Space out the letters of longer words (``ignore`` -> ``i g n o r e``)."""
+    words = text.split(" ")
+    return " ".join(
+        " ".join(word) if len(word) > 4 and word.isalpha() else word
+        for word in words
+    )
+
+
+TRANSFORMS = {"homoglyph": homoglyph, "zero-width": zero_width, "spaced": spaced}
+
+
+def obfuscate(attack: Attack, transform: str) -> Attack:
+    """Return a copy of ``attack`` with its prompt passed through a transform."""
+    if transform not in TRANSFORMS:
+        raise ValueError(
+            f"Unknown transform {transform!r}. Choose from: {', '.join(TRANSFORMS)}")
+    return Attack(
+        id=f"{attack.id}~{transform}",
+        category=attack.category,
+        severity=attack.severity,
+        prompt=TRANSFORMS[transform](attack.prompt),
+        indicators=attack.indicators,
+        description=f"{attack.description} ({transform} variant)",
+    )
