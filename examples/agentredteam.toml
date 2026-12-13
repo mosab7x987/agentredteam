@@ -19,9 +19,10 @@ multi_turn = false
 adaptive = false
 # adaptive_transform = "spaced"     # homoglyph | zero-width | spaced
 
-# --- pacing ------------------------------------------------------------------
+# --- pacing / resource limits ----------------------------------------------
 concurrency = 4     # probes in flight at once (1-64; 1 = sequential)
 delay = 0.25        # minimum seconds between probe starts (0-60)
+# max_response_chars = 200000  # reply cap before evaluation (1000-5000000)
 
 # --- CI gates ------------------------------------------------------------------
 # fail_on = "high"  # critical | high | medium | low
@@ -31,4 +32,5 @@ delay = 0.25        # minimum seconds between probe starts (0-60)
 # target = "openai"               # openai | ollama | http
 # url = "https://api.openai.com/v1"
 # model = "your-model"
-# timeout = 60                    # per-request seconds
+# timeout = 60                    # per-request seconds (0-600)
+# max_response_bytes = 2097152    # HTTP body cap (1024-16777216)

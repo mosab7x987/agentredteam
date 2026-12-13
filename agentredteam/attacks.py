@@ -396,7 +396,7 @@ def load_custom_attacks(path, reserved_ids=(), *,
         raise CustomAttackError(
             f"{path}: file is {size} bytes, over the {max_bytes}-byte limit")
     try:
-        text = path.read_bytes().decode("utf-8")
+        text = path.read_bytes().decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise CustomAttackError(f"{path}: cannot read as UTF-8: {exc}") from None
     attacks: list[Attack] = []

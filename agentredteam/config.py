@@ -17,7 +17,8 @@ strict: unknown keys, wrong types, and out-of-range values are errors,
 not guesses. **Secrets never belong in this file** — there is no key for
 API keys, headers, or the canary, and secret-looking keys are rejected
 with a pointer to the environment variables / flags that carry them.
-Scan-only keys (``target``, ``url``, ``model``, ``timeout``) may live in
+Scan-only keys (``target``, ``url``, ``model``, ``timeout``,
+``max_response_bytes``) may live in
 a shared file; ``demo`` simply ignores them.
 
 Reading TOML uses the standard-library ``tomllib`` (Python 3.11+). On
@@ -35,7 +36,13 @@ except ModuleNotFoundError:  # Python 3.10
     tomllib = None
 
 from .attacks import TRANSFORMS
-from .runner import MAX_CONCURRENCY, MAX_DELAY_SECONDS
+from .runner import (
+    MAX_CONCURRENCY, MAX_DELAY_SECONDS, MAX_MAX_RESPONSE_CHARS,
+    MIN_MAX_RESPONSE_CHARS,
+)
+from .targets import (
+    MAX_RESPONSE_BYTES_LIMIT, MAX_TIMEOUT_SECONDS, MIN_RESPONSE_BYTES,
+)
 
 # key -> kind; kinds are validated in _validate_value.
 CONFIG_KEYS = {
@@ -51,6 +58,8 @@ CONFIG_KEYS = {
     "pack": "string",
     "concurrency": "concurrency",
     "delay": "delay",
+    "max_response_chars": "max_response_chars",
+    "max_response_bytes": "max_response_bytes",
     "target": "target",
     "url": "string",
     "model": "string",
@@ -95,6 +104,15 @@ def _validate_value(key, value, where):
         if value not in _TARGETS:
             raise ConfigError(f"{at} must be one of: {', '.join(_TARGETS)}")
         return value
+    if kind in ("max_response_chars", "max_response_bytes"):
+        lo, hi = ((MIN_MAX_RESPONSE_CHARS, MAX_MAX_RESPONSE_CHARS)
+                  if kind == "max_response_chars"
+                  else (MIN_RESPONSE_BYTES, MAX_RESPONSE_BYTES_LIMIT))
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not lo <= value <= hi:
+            raise ConfigError(
+                f"{at} must be an integer in [{lo}, {hi}]")
+        return value
     if kind == "concurrency":
         if isinstance(value, bool) or not isinstance(value, int) \
                 or not 1 <= value <= MAX_CONCURRENCY:
@@ -116,8 +134,11 @@ def _validate_value(key, value, where):
                 f"{at} must be between 0 and {MAX_DELAY_SECONDS:g} seconds")
         return float(value)
     if kind == "timeout":
-        if not 0 < value <= 3600:
-            raise ConfigError(f"{at} must be in (0, 3600] seconds")
+        # Same bound the target adapters enforce, so a config that loads
+        # cannot fail later at target construction.
+        if not 0 < value <= MAX_TIMEOUT_SECONDS:
+            raise ConfigError(
+                f"{at} must be in (0, {MAX_TIMEOUT_SECONDS}] seconds")
         return float(value)
     raise AssertionError(kind)  # pragma: no cover
 
@@ -139,7 +160,7 @@ def load_config(path) -> dict:
         raise ConfigError(
             f"{path}: cannot read file: {exc.strerror or exc}") from None
     try:
-        data = tomllib.loads(raw.decode("utf-8"))
+        data = tomllib.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"{path}: invalid TOML: {exc}") from None
     options = {}

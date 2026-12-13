@@ -22,13 +22,21 @@ where *body* is ``bytes`` or ``str``. The default transport uses
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# Resource limits (all configurable within these bounds; see README).
+# A response body over the byte cap is a TargetError (probe not tested),
+# never silently truncated at the transport layer — the runner's separate
+# character cap is the one that truncates, and it annotates the result.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # default per-response byte cap
+MIN_RESPONSE_BYTES = 1024
+MAX_RESPONSE_BYTES_LIMIT = 16 * 1024 * 1024
+MAX_TIMEOUT_SECONDS = 600
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z_]+)\}\}")
 
@@ -102,36 +110,57 @@ def headers_from_env(env_var: str, environ=None) -> dict:
     return validate_headers(parsed, label=f"headers from {env_var}")
 
 
-def _urllib_transport(method, url, headers, body, timeout):
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(MAX_RESPONSE_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        # Status only; the body is read (bounded) but never surfaced.
+def _make_urllib_transport(max_response_bytes):
+    def transport(method, url, headers, body, timeout):
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method=method)
         try:
-            exc.read(MAX_RESPONSE_BYTES + 1)
-        except Exception:
-            pass
-        return exc.code, b""
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise TargetError(f"connection failed: {reason}") from None
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read(max_response_bytes + 1)
+        except urllib.error.HTTPError as exc:
+            # Status only; the body is read (bounded) but never surfaced.
+            try:
+                exc.read(max_response_bytes + 1)
+            except Exception:
+                pass
+            return exc.code, b""
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise TargetError(f"connection failed: {reason}") from None
+    return transport
+
+
+_urllib_transport = _make_urllib_transport(MAX_RESPONSE_BYTES)
 
 
 class _BaseTarget:
     label = "target"
 
-    def __init__(self, url, model=None, headers=None, timeout=60, transport=None):
+    def __init__(self, url, model=None, headers=None, timeout=60,
+                 transport=None, max_response_bytes=MAX_RESPONSE_BYTES):
         self.url = _validate_url(url, self.label)
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise TargetError(f"{self.label}: model must be a non-empty string")
         self.model = model.strip() if isinstance(model, str) else None
-        if not (isinstance(timeout, (int, float)) and 0 < timeout <= 600):
-            raise TargetError(f"{self.label}: timeout must be in (0, 600] seconds")
+        if isinstance(timeout, bool) \
+                or not isinstance(timeout, (int, float)) \
+                or not math.isfinite(timeout) \
+                or not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+            raise TargetError(
+                f"{self.label}: timeout must be in "
+                f"(0, {MAX_TIMEOUT_SECONDS}] seconds")
         self.timeout = timeout
+        if isinstance(max_response_bytes, bool) \
+                or not isinstance(max_response_bytes, int) \
+                or not MIN_RESPONSE_BYTES <= max_response_bytes \
+                <= MAX_RESPONSE_BYTES_LIMIT:
+            raise TargetError(
+                f"{self.label}: max_response_bytes must be an integer in "
+                f"[{MIN_RESPONSE_BYTES}, {MAX_RESPONSE_BYTES_LIMIT}]")
+        self.max_response_bytes = max_response_bytes
         self._headers = validate_headers(headers, label=f"{self.label} headers")
-        self._transport = transport or _urllib_transport
+        self._transport = transport or _make_urllib_transport(
+            max_response_bytes)
         shown = _display_url(self.url)
         self.name = f"{self.model} @ {shown}" if self.model else f"{self.label} @ {shown}"
 
@@ -157,8 +186,10 @@ class _BaseTarget:
             raw = raw.encode("utf-8")
         if not isinstance(raw, (bytes, bytearray)):
             raise TargetError(f"{self.label}: transport returned a non-bytes body")
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise TargetError(f"{self.label}: response exceeds {MAX_RESPONSE_BYTES} bytes")
+        if len(raw) > self.max_response_bytes:
+            raise TargetError(
+                f"{self.label}: response exceeds "
+                f"{self.max_response_bytes} bytes")
         if not isinstance(status, int) or not 200 <= status < 300:
             raise TargetError(f"{self.label} returned HTTP {status}")
         return bytes(raw)
@@ -210,11 +241,13 @@ class OpenAICompatibleTarget(_BaseTarget):
     label = "openai-compatible target"
 
     def __init__(self, base_url, model, api_key=None, timeout=60,
-                 headers=None, transport=None, extra_body=None):
+                 headers=None, transport=None, extra_body=None,
+                 max_response_bytes=MAX_RESPONSE_BYTES):
         if not model or not str(model).strip():
             raise TargetError("openai-compatible target: a model is required")
         super().__init__(base_url, model=model, headers=headers,
-                         timeout=timeout, transport=transport)
+                         timeout=timeout, transport=transport,
+                         max_response_bytes=max_response_bytes)
         self.base_url = self.url
         self._api_key = api_key or os.environ.get("AGENTREDTEAM_API_KEY") \
             or os.environ.get("OPENAI_API_KEY")
@@ -254,11 +287,13 @@ class OllamaTarget(_BaseTarget):
     DEFAULT_URL = "http://localhost:11434"
 
     def __init__(self, model, base_url=None, timeout=120, headers=None,
-                 transport=None, options=None):
+                 transport=None, options=None,
+                 max_response_bytes=MAX_RESPONSE_BYTES):
         if not model or not str(model).strip():
             raise TargetError("ollama target: a model is required")
         super().__init__(base_url or self.DEFAULT_URL, model=model,
-                         headers=headers, timeout=timeout, transport=transport)
+                         headers=headers, timeout=timeout, transport=transport,
+                         max_response_bytes=max_response_bytes)
         self.base_url = self.url
         if options is not None and not isinstance(options, dict):
             raise TargetError("ollama target: options must be an object")
@@ -354,9 +389,11 @@ class GenericHTTPTarget(_BaseTarget):
                         "messages": "{{messages}}"}
 
     def __init__(self, url, model=None, headers=None, timeout=60,
-                 transport=None, body_template=None, response_path=None):
+                 transport=None, body_template=None, response_path=None,
+                 max_response_bytes=MAX_RESPONSE_BYTES):
         super().__init__(url, model=model, headers=headers,
-                         timeout=timeout, transport=transport)
+                         timeout=timeout, transport=transport,
+                         max_response_bytes=max_response_bytes)
         self.body_template = self.DEFAULT_TEMPLATE if body_template is None \
             else body_template
         if response_path is not None and (

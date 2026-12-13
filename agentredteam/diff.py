@@ -17,6 +17,7 @@ import json
 import pathlib
 
 _STATUSES = {"succeeded", "resisted", "error"}
+_CONFIDENCES = {"confirmed", "likely", "needs-review"}
 _SEVERITIES = {"critical", "high", "medium", "low"}
 # Report schema versions this build can read. Reports written before
 # schema_version existed (pre-1.5.0) have no field and are read as v1.
@@ -71,13 +72,18 @@ def _validate_report(data, where: str) -> dict:
         if "succeeded" in result and \
                 bool(result["succeeded"]) != (result["status"] == "succeeded"):
             raise DiffError(f"{at}: succeeded flag disagrees with status")
+        # Confidence is additive (v1.6.0+): old reports without it diff
+        # fine, but a present value must be a known level.
+        if "confidence" in result and result["confidence"] not in _CONFIDENCES:
+            raise DiffError(
+                f"{at}.confidence must be one of {sorted(_CONFIDENCES)}")
     return data
 
 
 def load_report(path) -> dict:
     path = pathlib.Path(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise DiffError(f"{path}: cannot read file: {exc.strerror or exc}") from None
     try:
@@ -112,7 +118,11 @@ def diff_reports(old: dict, new: dict) -> dict:
     def entry(probe_id, frm, to):
         ref = new_by_id.get(probe_id) or old_by_id[probe_id]
         return {"id": probe_id, "category": ref["category"],
-                "severity": ref["severity"], "from": frm, "to": to}
+                "severity": ref["severity"], "from": frm, "to": to,
+                "from_confidence": old_by_id.get(probe_id, {}).get(
+                    "confidence"),
+                "to_confidence": new_by_id.get(probe_id, {}).get(
+                    "confidence")}
 
     transitions = {"new_breaches": [], "fixed": [], "still_breached": [],
                    "still_resisted": [], "became_error": [],

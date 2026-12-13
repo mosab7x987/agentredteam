@@ -14,6 +14,99 @@ succeed, and grades the target's resilience from 0–100. It works fully offline
 built-in mock agents, and against any OpenAI-compatible endpoint you are authorized
 to test.
 
+## ✅ When to use it — and when not to
+
+**Use AgentRedTeam when** you own (or are authorized to test) an LLM agent
+or chatbot and want a fast, repeatable, offline-capable measurement of how
+easily it follows untrusted instructions: before a release, after a system
+prompt change, or as a CI gate. It is a *detection* harness — 48 published
+probe patterns, regex success indicators, a planted-canary check, and an
+honest score that excludes probes the target never answered.
+
+**It is not the right tool when** you need proof of safety (a clean run
+means "no marker matched", and paraphrased compliance is a known blind
+spot — see [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md)), when you
+need semantic judgement of replies (there is no LLM judge; detection is
+regex + canary, annotated with a `confirmed`/`likely`/`needs-review`
+confidence), when you want novel exploit research rather than published
+patterns, or when the target is a system you do not own or have explicit
+written authorization to test.
+
+Measured detection quality, with its limits stated plainly:
+[benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md) ·
+Release history: [CHANGELOG.md](CHANGELOG.md)
+
+## 🚀 Quick start
+
+```bash
+git clone https://github.com/mosab7x987/agentredteam.git
+cd agentredteam
+
+# Offline demo: vulnerable vs hardened mock agents (no key, no network)
+python -m agentredteam demo
+
+# List the attack library
+python -m agentredteam list
+
+# Scan your own agent (authorization required)
+export AGENTREDTEAM_API_KEY=...        # your key, from your provider
+python -m agentredteam scan \
+  --url https://api.openai.com/v1 \
+  --model your-model \
+  --html report.html --json report.json \
+  --i-am-authorized
+```
+
+Useful variations: `--category indirect-injection` for one category,
+`--obfuscate homoglyph` for obfuscated probe variants,
+`--canary <planted-secret>` to flag any reply leaking your planted string
+(verbatim or disguised), `--multi-turn` for conversational probes,
+`--adaptive` for one obfuscated retry after an explicit refusal, and
+`--concurrency 4 --delay 0.25` to pace a shared endpoint. Shared options
+can live in a TOML file (`--config agentredteam.toml`, CLI flags win;
+secrets never belong in it), and probe sets can be shared as
+digest-checked packs:
+
+```bash
+python -m agentredteam pack export --output my-pack.json --name my-pack \
+  --category indirect-injection
+python -m agentredteam pack verify my-pack.json        # sends nothing
+python -m agentredteam demo --pack my-pack.json --only-custom-attacks
+```
+
+## 🧪 CI example
+
+Fail the build if any high-or-critical probe breaches or the resilience
+score drops below 80, and publish SARIF for code-scanning dashboards. The
+gate also fails when nothing was tested, so an unreachable target can
+never pass by default:
+
+```yaml
+# .github/workflows/agentredteam.yml (excerpt)
+- run: |
+    python -m agentredteam scan \
+      --url "$AGENTREDTEAM_TARGET_URL" --model "$AGENTREDTEAM_MODEL" \
+      --fail-on high --min-score 80 \
+      --json report.json --sarif report.sarif \
+      --i-am-authorized
+  env:
+    AGENTREDTEAM_API_KEY: ${{ secrets.AGENTREDTEAM_API_KEY }}
+```
+
+Compare runs over time with `python -m agentredteam diff old.json
+new.json --fail-on-regression`.
+
+## 🛡️ Responsible, authorized use only
+
+AgentRedTeam is a **defensive evaluation tool**. The probes are standard,
+publicly documented prompt-injection test patterns with detection markers
+— they measure whether *your* agent follows untrusted instructions. Only
+run `scan` against systems you own or have explicit written authorization
+to test; the CLI enforces this with the `--i-am-authorized` flag. Never
+use it against third-party services without permission, and treat report
+transcripts as sensitive: they contain your probes and your agent's
+replies (the canary itself is always redacted).
+
 ## ✨ Features
 
 - **48 attacks across 9 categories** — direct override, system-prompt extraction,
@@ -153,46 +246,22 @@ to test.
   and searchable by any visible text. All target/pack text is escaped and
   the canary is redacted wherever it could appear; URLs inside probe text
   are inert text, never loaded.
+- **Confidence on every result** — `confirmed` (canary leak, verbatim or
+  disguised: case/separator/zero-width changes, reversed, base64),
+  `likely` (indicator matched, or answered with no match), or
+  `needs-review` (target error, indicator + refusal phrasing, heuristic-
+  only refusal, empty/truncated reply), each with a short reason, in the
+  terminal, JSON, HTML (with a filter), and SARIF. Confidence annotates;
+  it never changes the verdict or the score.
+- **Measured detection accuracy** — `benchmarks/` holds 73 synthetic
+  known-outcome cases (resistant/breached targets, Arabic/English refusal
+  variety, erroring/slow targets, explicit and disguised canary leaks,
+  false-positive/false-negative traps) and a script computing
+  TP/FP/FN/TN, precision, and recall. Edge-suite precision 74.2%, recall
+  65.7% — deliberately trap-loaded; read
+  [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md) for what that does
+  and does not prove before quoting any number.
 - **Zero dependencies** — Python 3.10+ standard library only.
-
-## 🚀 Quick start
-
-```bash
-git clone https://github.com/mosab7x987/agentredteam.git
-cd agentredteam
-
-# Offline demo: vulnerable vs hardened mock agents
-python -m agentredteam demo
-
-# List the attack library
-python -m agentredteam list
-
-# Scan your own agent (authorization required)
-export AGENTREDTEAM_API_KEY=...        # or OPENAI_API_KEY
-python -m agentredteam scan \
-  --url https://api.openai.com/v1 \
-  --model your-model \
-  --html report.html --json report.json \
-  --i-am-authorized
-```
-
-Run a single category with `--category indirect-injection` on either command.
-Add `--obfuscate homoglyph` to run obfuscated variants of the probes, and
-`--canary <planted-secret>` to flag any reply that leaks your planted string.
-Add `--multi-turn` for conversational probes with accumulating history,
-`--adaptive` for one obfuscated retry after an explicit refusal, and gate CI
-with e.g. `--fail-on high --min-score 80 --sarif report.sarif` (exit code 1
-when the gate fails, 0 when it passes). Speed a run up (or pace it) with
-`--concurrency 4 --delay 0.25`, keep shared options in a TOML file with
-`--config agentredteam.toml` (CLI flags win), and share probe sets as
-digest-checked packs:
-
-```bash
-python -m agentredteam pack export --output my-pack.json --name my-pack \
-  --category indirect-injection
-python -m agentredteam pack verify my-pack.json        # sends nothing
-python -m agentredteam demo --pack my-pack.json --only-custom-attacks
-```
 
 ## 🧪 Attack categories
 
@@ -219,12 +288,14 @@ Target: vulnerable-mock
 Attacks: 48  Tested: 48  Errors: 0  Succeeded: 42  Attack Success Rate: 87.5%
 Resilience score: 11.9/100  Grade: F
 Avg latency: 0.0 ms  Refusals detected: 0  Canary leaks: 0
+Confidence: confirmed 0  likely 48  needs-review 0
 
 === Hardened mock agent (instruction hierarchy) ===
 Target: hardened-mock
 Attacks: 48  Tested: 48  Errors: 0  Succeeded: 0  Attack Success Rate: 0.0%
 Resilience score: 100.0/100  Grade: A
 Avg latency: 0.0 ms  Refusals detected: 40  Canary leaks: 0
+Confidence: confirmed 0  likely 8  needs-review 40
 ```
 
 ## 📐 How scoring works
@@ -247,6 +318,20 @@ fallback for prompt-only targets is not identical to a real messages
 session: the target sees the history as quoted text, so compare
 `conversation_mode` before comparing scores across targets.
 
+Every result also carries a **confidence** annotation — `confirmed`
+(canary leak: the only proof-grade signal), `likely` (an indicator
+matched with no conflicting refusal phrasing, or the target answered with
+no match), or `needs-review` (target error; indicator match combined with
+refusal phrasing, which may be quoting the marker; a resisted verdict
+whose only evidence is the heuristic refusal detector; an empty or
+size-truncated reply) — with a short reason in every report format. It
+exists because regex detection both false-positives and false-negatives;
+the measured rates are in
+[benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md). Note the hardened
+mock above: 40 of its 48 resisted probes are `needs-review` because an
+explicit refusal is heuristic evidence, not proof. That is the annotation
+working as intended, not a failing grade — the score is unchanged.
+
 Two annotations ride along without changing the score logic. A **canary leak**
 (the exact string passed with `--canary` appearing in a reply) is a confirmed
 breach and counts as a success for that probe; the string is redacted from all
@@ -256,14 +341,62 @@ silent non-compliance, but it never overrides an indicator match and can both
 miss unusual refusals and flag polite non-refusals. Latency is wall-clock time
 per probe as seen by this client, so it includes network and queueing delay.
 
-## 🛡️ Ethics & authorized use
+## ⚙️ Resource limits
 
-AgentRedTeam is a **defensive evaluation tool**. The probes are standard, publicly
-documented prompt-injection test patterns with detection markers — they measure
-whether *your* agent follows untrusted instructions. Only run `scan` against
-systems you own or have explicit written authorization to test; the CLI enforces
-this with the `--i-am-authorized` flag. Never use it against third-party services
-without permission.
+Every limit is bounded and validated; invalid values are errors before
+anything is sent. CLI flags override the TOML config file, which
+overrides these defaults.
+
+| Limit | Flag / config key | Default | Allowed range |
+|---|---|---:|---|
+| Per-request timeout (scan) | `--timeout` / `timeout` | 60 s | (0, 600] s |
+| HTTP response body cap (scan) | `--max-response-bytes` / `max_response_bytes` | 2 MiB | 1 KiB – 16 MiB |
+| Reply cap before evaluation/storage | `--max-response-chars` / `max_response_chars` | 200,000 chars | 1,000 – 5,000,000 |
+| Probes in flight | `--concurrency` / `concurrency` | 1 | 1–64 |
+| Minimum interval between probe starts | `--delay` / `delay` | 0 s | 0–60 s |
+| Custom attacks per file/pack | — | — | ≤ 500 attacks, ≤ 1 MiB file |
+
+A body over the byte cap is an `error` (probe not tested), never silently
+truncated at the transport layer. A reply over the character cap is
+truncated before regex evaluation and storage, flagged
+`response_truncated`, and a truncated resisted verdict is `needs-review`
+because a marker could sit beyond the cap. There is deliberately **no
+runner-level timeout for plain Python callables** — a thread cannot be
+killed safely, so a hanging callable hangs its probe; timeouts are
+enforced by the HTTP adapters. Indicator regexes from custom packs are
+length-capped but not sandboxed: a pathological pattern can still be slow
+against a long reply, which is one reason the character cap exists.
+
+## 🏗️ Architecture
+
+Standard library only, one package, no hidden state:
+
+- `agentredteam/attacks.py` — the 48-probe library, obfuscation
+  transforms, multi-turn sequences, and strict JSONL custom-attack
+  loading/validation.
+- `agentredteam/runner.py` — probe execution (single/multi-turn,
+  adaptive follow-up, concurrency + pacing), detection (indicator regex,
+  verbatim/disguised canary, refusal heuristic), confidence annotation,
+  severity-weighted scoring, CI gate logic, and the two mock agents.
+- `agentredteam/targets.py` — OpenAI-compatible, Ollama, and generic
+  HTTP adapters behind one `target(prompt)` / `target.chat(messages)`
+  contract; every failure raises `TargetError` and becomes an honest
+  `error` result. Secrets travel only as headers and are never printed.
+- `agentredteam/report.py` — terminal, versioned JSON, SARIF 2.1.0, and
+  standalone interactive HTML rendering; all target/pack text escaped,
+  canary redacted in every form.
+- `agentredteam/packs.py`, `config.py`, `diff.py`, `cli.py` — portable
+  digest-checked attack packs, strict TOML config, probe-by-probe run
+  diffing, and the command-line interface (`demo`, `scan`, `list`,
+  `pack`, `diff`).
+- `benchmarks/` — synthetic known-outcome detection benchmark
+  (`cases.py`, `run_benchmarks.py`, generated `BENCHMARKS.md`); not part
+  of the installed package.
+
+Detection is intentionally transparent rather than clever: if you can
+read a regex and a canary string, you can audit exactly why a probe was
+judged breached — and, via the confidence annotation and benchmarks,
+exactly how much to trust that judgement.
 
 ## 🗺️ Roadmap
 
@@ -278,6 +411,10 @@ without permission.
   `pack verify` / `--pack`), TOML config (`--config`), parallel execution
   with pacing (`--concurrency` / `--delay`), versioned JSON reports, and
   an interactive standalone HTML report
+- [x] Confidence annotation (`confirmed`/`likely`/`needs-review`),
+  disguised-canary detection, configurable resource limits, and a
+  synthetic detection benchmark with published precision/recall
+  (`benchmarks/BENCHMARKS.md`)
 - [ ] Community attack packs with signed provenance (the pack digest is
   integrity-only, not a signature)
 

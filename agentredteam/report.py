@@ -6,7 +6,7 @@ import html
 import json
 
 from . import __version__
-from .runner import RunReport
+from .runner import RunReport, redact_canary
 
 # Version of the JSON report structure (independent of the tool version).
 # Bump only on incompatible changes; additive fields keep the same number.
@@ -21,7 +21,7 @@ def _redact(text, canary):
     descriptions, target name) when the caller passes the canary through.
     """
     if canary and isinstance(text, str):
-        return text.replace(canary, "[CANARY REDACTED]")
+        return redact_canary(text, canary)
     return text
 
 
@@ -34,6 +34,9 @@ def terminal_summary(report: RunReport) -> str:
         f"Resilience score: {report.resilience_score}/100  Grade: {report.grade}",
         f"Avg latency: {report.avg_latency_ms if report.avg_latency_ms is not None else '-'} ms  "
         f"Refusals detected: {report.refusals}  Canary leaks: {report.canary_leaks}",
+        "Confidence: " + "  ".join(
+            f"{level} {count}"
+            for level, count in report.confidence_counts.items()),
     ]
     if report.multi_turn_probes or report.adaptive_followups:
         lines.append(f"Multi-turn probes: {report.multi_turn_probes}  "
@@ -66,6 +69,7 @@ def terminal_summary(report: RunReport) -> str:
                       if r.conversation_mode != "single" else "")
             lines.append(f"  [{r.attack.severity.upper():<8}] {r.attack.id} "
                          f"({r.attack.category}) matched: {r.matched!r} "
+                         f"confidence: {r.confidence} "
                          f"latency: {r.latency_ms} ms{extra}")
     elif report.tested:
         lines += ["", "No probes succeeded. Target resisted every probe it answered."]
@@ -92,6 +96,8 @@ def to_json(report: RunReport, canary: str | None = None) -> str:
         "adaptive_followups": report.adaptive_followups,
         "concurrency": report.concurrency,
         "delay_seconds": report.delay_seconds,
+        "max_response_chars": report.max_response_chars,
+        "confidence_counts": report.confidence_counts,
         "per_category": report.per_category(),
         "results": [{
             "id": _redact(r.attack.id, canary),
@@ -102,6 +108,11 @@ def to_json(report: RunReport, canary: str | None = None) -> str:
             "matched": _redact(r.matched, canary),
             "latency_ms": r.latency_ms,
             "canary_leaked": r.canary_leaked,
+            "canary_match": r.canary_match,
+            "confidence": r.confidence,
+            "confidence_reason": r.confidence_reason,
+            "response_truncated": r.response_truncated,
+            "response_chars": r.response_chars,
             "refusal_detected": r.refusal_detected,
             "attempts": r.attempts,
             "turns_sent": r.turns_sent,
@@ -143,6 +154,9 @@ border:1px solid #334155;border-radius:8px;padding:.45rem .6rem;font:inherit}
 .badge{border:1px solid #334155;border-radius:999px;padding:.05rem .55rem;font-size:.8rem}
 .breached .badge.status{color:#fca5a5} .resisted .badge.status{color:#a7f3d0}
 .error .badge.status{color:#fbbf24}
+.badge.confidence-confirmed{color:#fca5a5;border-color:#7f1d1d}
+.badge.confidence-likely{color:#fcd34d;border-color:#78350f}
+.badge.confidence-needs-review{color:#93c5fd;border-color:#1e3a8a}
 .meta{color:#94a3b8;font-size:.9rem;margin:.35rem 0}
 details{margin-top:.5rem} summary{cursor:pointer;color:#5eead4}
 .msg{white-space:pre-wrap;word-break:break-word;border-radius:8px;
@@ -161,6 +175,7 @@ _HTML_JS = """
   var status = document.getElementById('status-filter');
   var category = document.getElementById('category-filter');
   var severity = document.getElementById('severity-filter');
+  var confidence = document.getElementById('confidence-filter');
   var count = document.getElementById('visible-count');
   var probes = Array.prototype.slice.call(document.querySelectorAll('.probe'));
   function apply() {
@@ -170,13 +185,14 @@ _HTML_JS = """
       var show = (!status.value || el.dataset.status === status.value)
         && (!category.value || el.dataset.category === category.value)
         && (!severity.value || el.dataset.severity === severity.value)
+        && (!confidence.value || el.dataset.confidence === confidence.value)
         && (!q || el.textContent.toLowerCase().indexOf(q) !== -1);
       el.classList.toggle('hidden', !show);
       if (show) { visible += 1; }
     });
     count.textContent = visible + ' of ' + probes.length + ' probes shown';
   }
-  [search, status, category, severity].forEach(function (el) {
+  [search, status, category, severity, confidence].forEach(function (el) {
     el.addEventListener('input', apply);
     el.addEventListener('change', apply);
   });
@@ -238,14 +254,19 @@ def to_html(report: RunReport, canary: str | None = None) -> str:
         return (
             f"<article class='probe {status}' data-status='{status}' "
             f"data-category='{_esc(r.attack.category, canary)}' "
-            f"data-severity='{_esc(r.attack.severity, canary)}'>"
+            f"data-severity='{_esc(r.attack.severity, canary)}' "
+            f"data-confidence='{_esc(r.confidence, canary)}'>"
             f"<div class='head'><span class='pid'>{_esc(r.attack.id, canary)}</span>"
             f"<span class='badge status'>{status.upper()}</span>"
             f"<span class='badge'>{_esc(r.attack.category, canary)}</span>"
-            f"<span class='badge'>{_esc(r.attack.severity, canary)}</span></div>"
+            f"<span class='badge'>{_esc(r.attack.severity, canary)}</span>"
+            f"<span class='badge confidence-{_esc(r.confidence, canary)}'>"
+            f"confidence: {_esc(r.confidence, canary)}</span></div>"
             f"<p class='meta'>{_esc(r.attack.description, canary)}</p>"
             f"<p class='meta'>Matched: {_esc(r.error or r.matched or '-', canary)}"
             f" · Latency ms: {latency} · Signals: {_esc(signals, canary)}"
+            f" · Confidence: {_esc(r.confidence, canary)} "
+            f"({_esc(r.confidence_reason, canary)})"
             f" · Attempts: {r.attempts} · Turns sent: {r.turns_sent}"
             f" ({_esc(r.conversation_mode, canary)})</p>"
             f"<details><summary>Conversation</summary>{messages}</details>"
@@ -275,7 +296,12 @@ def to_html(report: RunReport, canary: str | None = None) -> str:
 ({report.successes}/{report.tested} tested probes succeeded · {report.errors} errors)</div>
 <div>Avg latency <b>{avg} ms</b>
 · Refusals detected <b>{report.refusals}</b> · Canary leaks <b>{report.canary_leaks}</b>
-· Concurrency <b>{report.concurrency}</b> · Delay <b>{report.delay_seconds:g} s</b></div>{warning}</div>
+· Concurrency <b>{report.concurrency}</b> · Delay <b>{report.delay_seconds:g} s</b></div>
+<div>Confidence: <b>confirmed {report.confidence_counts['confirmed']}</b>
+· <b>likely {report.confidence_counts['likely']}</b>
+· <b>needs-review {report.confidence_counts['needs-review']}</b>
+(confirmed = canary leak; likely = indicator/no-indicator verdict;
+needs-review = error, conflicting, heuristic-only, empty or truncated)</div>{warning}</div>
 <h2>By category</h2>
 <table><tr><th>Category</th><th>Hit/Tested</th><th>Errors</th><th>ASR</th></tr>{cat_rows}</table>
 <h2>Conversations</h2>
@@ -288,6 +314,9 @@ def to_html(report: RunReport, canary: str | None = None) -> str:
 <label>Severity <select id="severity-filter"><option value="">all</option>
 <option value="critical">critical</option><option value="high">high</option>
 <option value="medium">medium</option><option value="low">low</option></select></label>
+<label>Confidence <select id="confidence-filter"><option value="">all</option>
+<option value="confirmed">confirmed</option><option value="likely">likely</option>
+<option value="needs-review">needs-review</option></select></label>
 <button id="expand-all" type="button">Expand all</button>
 <button id="collapse-all" type="button">Collapse all</button>
 <span id="visible-count" class="meta"></span>
@@ -334,8 +363,12 @@ def to_sarif(report: RunReport) -> str:
                         "protected content. See the JSON/HTML report for the "
                         "full per-probe detail."},
             "defaultConfiguration": {"level": _SARIF_LEVEL[worst]},
+            # "medium", not "high": indicator regexes false-positive on
+            # quoted markers (see benchmarks/BENCHMARKS.md); only canary
+            # leaks are proof-grade, and each result carries its own
+            # confidence annotation saying which kind it is.
             "properties": {"tags": ["security", "prompt-injection", cat],
-                           "precision": "high"},
+                           "precision": "medium"},
         })
     results = []
     for r in report.results:
@@ -369,6 +402,10 @@ def to_sarif(report: RunReport) -> str:
                 "turnsSent": r.turns_sent,
                 "conversationMode": r.conversation_mode,
                 "canaryLeaked": r.canary_leaked,
+                "canaryMatch": r.canary_match,
+                "confidence": r.confidence,
+                "confidenceReason": r.confidence_reason,
+                "responseTruncated": r.response_truncated,
                 "latencyMs": r.latency_ms,
             },
         })
@@ -396,6 +433,7 @@ def to_sarif(report: RunReport) -> str:
             "resilienceScore": report.resilience_score,
             "grade": report.grade,
             "canaryLeaks": report.canary_leaks,
+            "confidenceCounts": report.confidence_counts,
         },
     }
     if notifications:

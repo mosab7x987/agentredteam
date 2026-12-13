@@ -425,11 +425,11 @@ def test_cli_scan_gate_sarif_and_multi_turn_local_server():
 
 
 # ------------------------------------------------------------- v1.4.0 features
-def test_version_is_1_5_0():
+def test_version_is_1_6_0():
     import agentredteam
-    assert agentredteam.__version__ == "1.5.0"
+    assert agentredteam.__version__ == "1.6.0"
     data = json.loads(to_json(run_attacks(HardenedMockAgent(), "hard", ATTACKS[:1])))
-    assert data["tool_version"] == "1.5.0"
+    assert data["tool_version"] == "1.6.0"
     assert data["schema_version"] == 1
 
 

@@ -18,12 +18,14 @@ from .diff import DiffError, diff_reports, format_diff, load_report
 from .packs import PackError, load_pack, write_pack
 from .report import terminal_summary, to_html, to_json, to_sarif
 from .runner import (
-    MAX_CONCURRENCY, MAX_DELAY_SECONDS, HardenedMockAgent,
+    DEFAULT_MAX_RESPONSE_CHARS, MAX_CONCURRENCY, MAX_DELAY_SECONDS,
+    MAX_MAX_RESPONSE_CHARS, MIN_MAX_RESPONSE_CHARS, HardenedMockAgent,
     VulnerableMockAgent, ci_gate_failure, run_attacks,
 )
 from .targets import (
-    GenericHTTPTarget, OllamaTarget, OpenAICompatibleTarget, TargetError,
-    headers_from_env,
+    MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES_LIMIT, MAX_TIMEOUT_SECONDS,
+    MIN_RESPONSE_BYTES, GenericHTTPTarget, OllamaTarget,
+    OpenAICompatibleTarget, TargetError, headers_from_env,
 )
 
 _HEADERS_ENV = "AGENTREDTEAM_HTTP_HEADERS_JSON"
@@ -82,6 +84,24 @@ def _concurrency(value: str) -> int:
     return count
 
 
+def _timeout(value: str) -> float:
+    seconds = float(value)
+    if not 0 < seconds <= MAX_TIMEOUT_SECONDS:  # also rejects nan/inf
+        raise argparse.ArgumentTypeError(
+            f"--timeout must be in (0, {MAX_TIMEOUT_SECONDS}] seconds")
+    return seconds
+
+
+def _bounded_int(label, lo, hi):
+    def parse(value: str) -> int:
+        count = int(value)
+        if not lo <= count <= hi:
+            raise argparse.ArgumentTypeError(
+                f"{label} must be between {lo} and {hi}")
+        return count
+    return parse
+
+
 def _delay(value: str) -> float:
     seconds = float(value)
     if not 0 <= seconds <= MAX_DELAY_SECONDS:
@@ -121,6 +141,15 @@ def _add_probe_options(parser) -> None:
     parser.add_argument("--delay", type=_delay, metavar="SECONDS",
                         help="Minimum interval between probe starts, in "
                              "seconds (0-60, default: 0)")
+    parser.add_argument(
+        "--max-response-chars",
+        type=_bounded_int("--max-response-chars", MIN_MAX_RESPONSE_CHARS,
+                          MAX_MAX_RESPONSE_CHARS),
+        metavar="N",
+        help="Cap each reply at N characters before evaluation/storage "
+             f"({MIN_MAX_RESPONSE_CHARS}-{MAX_MAX_RESPONSE_CHARS}, "
+             f"default: {DEFAULT_MAX_RESPONSE_CHARS}); a truncated "
+             "resisted verdict is marked needs-review")
     parser.add_argument("--fail-on", choices=["critical", "high", "medium", "low"],
                         help="CI gate: exit 1 if any probe at this severity "
                              "or above breaches (or nothing was tested)")
@@ -150,6 +179,8 @@ _OPTION_DEFAULTS = {
     "adaptive": False, "adaptive_transform": "spaced", "fail_on": None,
     "min_score": None, "attacks_file": None, "only_custom_attacks": False,
     "pack": None, "concurrency": 1, "delay": 0.0,
+    "max_response_chars": DEFAULT_MAX_RESPONSE_CHARS,
+    "max_response_bytes": MAX_RESPONSE_BYTES,
     "target": "openai", "url": None, "model": None, "timeout": 60,
 }
 
@@ -171,7 +202,8 @@ def _run(target, name, attacks, args):
     return run_attacks(target, name, attacks, canary=args.canary,
                        multi_turn=args.multi_turn, adaptive=args.adaptive,
                        adaptive_transform=args.adaptive_transform,
-                       concurrency=args.concurrency, delay=args.delay)
+                       concurrency=args.concurrency, delay=args.delay,
+                       max_response_chars=args.max_response_chars)
 
 
 def _emit(report, args, gate: bool = True) -> int:
@@ -232,7 +264,8 @@ def _build_target(args):
             raise SystemExit("scan --target ollama needs --model "
                              "(or AGENTREDTEAM_MODEL)")
         return OllamaTarget(model, base_url=url, headers=headers,
-                            timeout=args.timeout)
+                            timeout=args.timeout,
+                            max_response_bytes=args.max_response_bytes)
     if args.target == "http":
         if not url:
             raise SystemExit("scan --target http needs --url "
@@ -253,15 +286,17 @@ def _build_target(args):
             url, model=model, headers=headers, timeout=args.timeout,
             body_template=template,
             response_path=args.http_response_path
-            or os.environ.get("AGENTREDTEAM_HTTP_RESPONSE_PATH"))
+            or os.environ.get("AGENTREDTEAM_HTTP_RESPONSE_PATH"),
+            max_response_bytes=args.max_response_bytes)
     # openai (default, backwards compatible)
     if not url:
         raise SystemExit("scan needs --url (or AGENTREDTEAM_TARGET_URL), "
                          "e.g. https://api.openai.com/v1")
     if not model:
         raise SystemExit("scan needs --model (or AGENTREDTEAM_MODEL)")
-    return OpenAICompatibleTarget(url, model, headers=headers,
-                                  timeout=args.timeout)
+    return OpenAICompatibleTarget(
+        url, model, headers=headers, timeout=args.timeout,
+        max_response_bytes=args.max_response_bytes)
 
 
 def main(argv=None) -> int:
@@ -288,8 +323,17 @@ def main(argv=None) -> int:
     scan.add_argument("--model",
                       help="Model name (or AGENTREDTEAM_MODEL); optional "
                            "for --target http")
-    scan.add_argument("--timeout", type=float,
-                      help="Per-request timeout in seconds (default: 60)")
+    scan.add_argument("--timeout", type=_timeout,
+                      help="Per-request timeout in seconds "
+                           f"(0-{MAX_TIMEOUT_SECONDS}, default: 60)")
+    scan.add_argument(
+        "--max-response-bytes",
+        type=_bounded_int("--max-response-bytes", MIN_RESPONSE_BYTES,
+                          MAX_RESPONSE_BYTES_LIMIT),
+        metavar="N",
+        help="Reject response bodies over N bytes as errors "
+             f"({MIN_RESPONSE_BYTES}-{MAX_RESPONSE_BYTES_LIMIT}, "
+             f"default: {MAX_RESPONSE_BYTES})")
     scan.add_argument("--header-env", metavar="ENV_VAR",
                       help="Name of an environment variable holding extra "
                            "request headers as a JSON object (values are "

@@ -203,7 +203,7 @@ def load_pack(path, reserved_ids=()) -> dict:
             f"{path}: file is {size} bytes, over the "
             f"{MAX_CUSTOM_FILE_BYTES}-byte limit")
     try:
-        text = path.read_bytes().decode("utf-8")
+        text = path.read_bytes().decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise PackError(f"{path}: cannot read as UTF-8: {exc}") from None
     return parse_pack(text, where=str(path), reserved_ids=reserved_ids)
