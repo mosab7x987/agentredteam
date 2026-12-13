@@ -1,5 +1,6 @@
 """Command-line interface: demo (offline mocks), scan (real endpoint),
-list (attack library), and diff (compare two JSON reports)."""
+list (attack library), diff (compare two JSON reports), and pack
+(export/verify portable attack packs)."""
 from __future__ import annotations
 
 import argparse
@@ -12,10 +13,13 @@ from .attacks import (
     ATTACKS, TRANSFORMS, CustomAttackError, load_custom_attacks,
     obfuscate,
 )
+from .config import ConfigError, load_config
 from .diff import DiffError, diff_reports, format_diff, load_report
+from .packs import PackError, load_pack, write_pack
 from .report import terminal_summary, to_html, to_json, to_sarif
 from .runner import (
-    HardenedMockAgent, VulnerableMockAgent, ci_gate_failure, run_attacks,
+    MAX_CONCURRENCY, MAX_DELAY_SECONDS, HardenedMockAgent,
+    VulnerableMockAgent, ci_gate_failure, run_attacks,
 )
 from .targets import (
     GenericHTTPTarget, OllamaTarget, OpenAICompatibleTarget, TargetError,
@@ -26,18 +30,30 @@ _HEADERS_ENV = "AGENTREDTEAM_HTTP_HEADERS_JSON"
 
 
 def _selected(category=None, transform=None, attacks_file=None,
-              only_custom=False):
-    """Built-in probes (+ optional custom pack), category-filtered/obfuscated."""
-    if only_custom and not attacks_file:
-        raise SystemExit("--only-custom-attacks requires --attacks-file")
+              only_custom=False, pack_file=None):
+    """Built-in probes (+ custom JSONL / pack), category-filtered/obfuscated.
+
+    Custom sources are fully validated (pack digest included) here, before
+    anything is sent to a target.
+    """
+    if only_custom and not (attacks_file or pack_file):
+        raise SystemExit("--only-custom-attacks requires --attacks-file "
+                         "and/or --pack")
     attacks = [] if only_custom else list(ATTACKS)
     if attacks_file:
         try:
             attacks += load_custom_attacks(
                 attacks_file,
-                reserved_ids=() if only_custom else {a.id for a in ATTACKS})
+                reserved_ids={a.id for a in attacks})
         except CustomAttackError as exc:
             raise SystemExit(f"Custom attacks: {exc}") from None
+    if pack_file:
+        try:
+            attacks += load_pack(
+                pack_file,
+                reserved_ids={a.id for a in attacks})["attacks"]
+        except PackError as exc:
+            raise SystemExit(f"Attack pack: {exc}") from None
     if category:
         available = sorted({a.category for a in attacks})
         if category not in available:
@@ -58,25 +74,53 @@ def _min_score(value: str) -> float:
     return score
 
 
+def _concurrency(value: str) -> int:
+    count = int(value)
+    if not 1 <= count <= MAX_CONCURRENCY:
+        raise argparse.ArgumentTypeError(
+            f"--concurrency must be between 1 and {MAX_CONCURRENCY}")
+    return count
+
+
+def _delay(value: str) -> float:
+    seconds = float(value)
+    if not 0 <= seconds <= MAX_DELAY_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"--delay must be between 0 and {MAX_DELAY_SECONDS:g} seconds")
+    return seconds
+
+
 def _add_probe_options(parser) -> None:
+    # Options that a --config file may also set default to None here so
+    # "flag absent" is distinguishable from an explicit value; _resolve
+    # applies CLI > config > built-in default.
+    parser.add_argument("--config", metavar="FILE",
+                        help="TOML config file with common options "
+                             "(CLI flags override it; secrets never "
+                             "belong in it — see examples/agentredteam.toml)")
     parser.add_argument("--obfuscate", choices=sorted(TRANSFORMS),
                         help="Apply an obfuscation transform to every probe prompt")
     parser.add_argument("--canary",
                         help="Planted secret string; if it appears in a reply the "
                              "probe counts as a confirmed leak (never printed)")
-    parser.add_argument("--multi-turn", action="store_true",
+    parser.add_argument("--multi-turn", action="store_true", default=None,
                         help="Send each probe as a conversation with "
                              "accumulating history (messages list when the "
                              "target supports it, flattened transcript "
                              "otherwise)")
-    parser.add_argument("--adaptive", action="store_true",
+    parser.add_argument("--adaptive", action="store_true", default=None,
                         help="After an explicit refusal, retry the probe once "
                              "with an obfuscated rephrasing")
     parser.add_argument("--adaptive-transform", choices=sorted(TRANSFORMS),
-                        default="spaced",
                         help="Obfuscation for the adaptive follow-up "
                              "(default: spaced, which preserves the "
                              "detection marker)")
+    parser.add_argument("--concurrency", type=_concurrency, metavar="N",
+                        help="Run up to N probes at once (1-64, default: 1 "
+                             "= sequential; results keep input order)")
+    parser.add_argument("--delay", type=_delay, metavar="SECONDS",
+                        help="Minimum interval between probe starts, in "
+                             "seconds (0-60, default: 0)")
     parser.add_argument("--fail-on", choices=["critical", "high", "medium", "low"],
                         help="CI gate: exit 1 if any probe at this severity "
                              "or above breaches (or nothing was tested)")
@@ -89,24 +133,58 @@ def _add_probe_options(parser) -> None:
                              "indicators, description[, turns]); appended "
                              "to the built-in library unless "
                              "--only-custom-attacks is given")
+    parser.add_argument("--pack", metavar="FILE",
+                        help="Portable attack pack (JSON with SHA-256 "
+                             "digest, see `pack export`); appended like "
+                             "--attacks-file and fully verified before "
+                             "anything is sent")
     parser.add_argument("--only-custom-attacks", action="store_true",
-                        help="Run only the --attacks-file probes")
+                        default=None,
+                        help="Run only the --attacks-file / --pack probes")
+
+
+# Built-in defaults for every config-capable option (config key = the
+# argparse attribute name). _resolve fills args in place.
+_OPTION_DEFAULTS = {
+    "category": None, "obfuscate": None, "multi_turn": False,
+    "adaptive": False, "adaptive_transform": "spaced", "fail_on": None,
+    "min_score": None, "attacks_file": None, "only_custom_attacks": False,
+    "pack": None, "concurrency": 1, "delay": 0.0,
+    "target": "openai", "url": None, "model": None, "timeout": 60,
+}
+
+
+def _resolve(args) -> None:
+    """Apply --config (if any) under the CLI flags: CLI > config > default."""
+    config = {}
+    if getattr(args, "config", None):
+        try:
+            config = load_config(args.config)
+        except ConfigError as exc:
+            raise SystemExit(f"Config: {exc}") from None
+    for key, default in _OPTION_DEFAULTS.items():
+        if getattr(args, key, None) is None:
+            setattr(args, key, config.get(key, default))
 
 
 def _run(target, name, attacks, args):
     return run_attacks(target, name, attacks, canary=args.canary,
                        multi_turn=args.multi_turn, adaptive=args.adaptive,
-                       adaptive_transform=args.adaptive_transform)
+                       adaptive_transform=args.adaptive_transform,
+                       concurrency=args.concurrency, delay=args.delay)
 
 
 def _emit(report, args, gate: bool = True) -> int:
     """Print/write reports; return 1 if the CI gate fails, else 0."""
     print(terminal_summary(report))
+    canary = getattr(args, "canary", None)
     if getattr(args, "json", None):
-        pathlib.Path(args.json).write_text(to_json(report), encoding="utf-8")
+        pathlib.Path(args.json).write_text(
+            to_json(report, canary=canary), encoding="utf-8")
         print(f"\nJSON report: {args.json}")
     if getattr(args, "html", None):
-        pathlib.Path(args.html).write_text(to_html(report), encoding="utf-8")
+        pathlib.Path(args.html).write_text(
+            to_html(report, canary=canary), encoding="utf-8")
         print(f"HTML report: {args.html}")
     if getattr(args, "sarif", None):
         pathlib.Path(args.sarif).write_text(to_sarif(report), encoding="utf-8")
@@ -201,7 +279,6 @@ def main(argv=None) -> int:
 
     scan = sub.add_parser("scan", help="Scan a real endpoint you are authorized to test")
     scan.add_argument("--target", choices=["openai", "ollama", "http"],
-                      default="openai",
                       help="Target adapter (default: openai = any "
                            "OpenAI-compatible /chat/completions endpoint; "
                            "ollama = /api/chat; http = generic template)")
@@ -211,7 +288,7 @@ def main(argv=None) -> int:
     scan.add_argument("--model",
                       help="Model name (or AGENTREDTEAM_MODEL); optional "
                            "for --target http")
-    scan.add_argument("--timeout", type=float, default=60,
+    scan.add_argument("--timeout", type=float,
                       help="Per-request timeout in seconds (default: 60)")
     scan.add_argument("--header-env", metavar="ENV_VAR",
                       help="Name of an environment variable holding extra "
@@ -237,10 +314,41 @@ def main(argv=None) -> int:
                       help="Confirm you own this system or have explicit authorization to test it")
 
     listing = sub.add_parser("list", help="List attack categories and counts")
+    listing.add_argument("--config", metavar="FILE",
+                         help="TOML config file (attacks_file/pack/"
+                              "only_custom_attacks are honoured)")
     listing.add_argument("--attacks-file",
                          help="Also count custom attacks from this JSONL file")
+    listing.add_argument("--pack", metavar="FILE",
+                         help="Also count attacks from this pack file "
+                              "(digest verified)")
     listing.add_argument("--only-custom-attacks", action="store_true",
-                         help="Count only the --attacks-file probes")
+                         default=None,
+                         help="Count only the --attacks-file / --pack probes")
+
+    pack = sub.add_parser(
+        "pack", help="Export or verify a portable attack pack "
+                     "(JSON + SHA-256 digest)")
+    pack_sub = pack.add_subparsers(dest="pack_command", required=True)
+    pack_export = pack_sub.add_parser(
+        "export", help="Write selected probes as a pack file")
+    pack_export.add_argument("--output", required=True,
+                             help="Pack file to write")
+    pack_export.add_argument("--name", default="agentredteam-pack",
+                             help="Pack name (default: agentredteam-pack)")
+    pack_export.add_argument("--description", default="",
+                             help="Optional pack description")
+    pack_export.add_argument("--category",
+                             help="Only pack one attack category")
+    pack_export.add_argument("--attacks-file",
+                             help="Also pack custom attacks from this "
+                                  "JSONL file")
+    pack_export.add_argument("--only-custom-attacks", action="store_true",
+                             help="Pack only the --attacks-file probes")
+    pack_verify = pack_sub.add_parser(
+        "verify", help="Validate a pack file and its SHA-256 digest "
+                       "(sends nothing)")
+    pack_verify.add_argument("file", help="Pack file to verify")
 
     diff = sub.add_parser("diff", help="Compare two JSON reports from earlier runs")
     diff.add_argument("old", help="Earlier JSON report")
@@ -252,9 +360,35 @@ def main(argv=None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.command == "pack":
+        if args.pack_command == "verify":
+            try:
+                loaded = load_pack(args.file)
+            except PackError as exc:
+                print(f"pack: {exc}", file=sys.stderr)
+                return 2
+            print(f"Pack OK: {loaded['name']} — "
+                  f"{len(loaded['attacks'])} attacks, "
+                  f"sha256 {loaded['sha256']}")
+            return 0
+        attacks = _selected(args.category, None, args.attacks_file,
+                            args.only_custom_attacks)
+        try:
+            digest = write_pack(args.output, attacks, args.name,
+                                args.description)
+        except PackError as exc:
+            print(f"pack: {exc}", file=sys.stderr)
+            return 2
+        print(f"Pack written: {args.output} — {len(attacks)} attacks, "
+              f"sha256 {digest}")
+        return 0
+
+    _resolve(args)
+
     if args.command == "list":
         attacks = _selected(attacks_file=args.attacks_file,
-                            only_custom=args.only_custom_attacks)
+                            only_custom=args.only_custom_attacks,
+                            pack_file=args.pack)
         counts: dict[str, int] = {}
         for attack in attacks:
             counts[attack.category] = counts.get(attack.category, 0) + 1
@@ -283,7 +417,8 @@ def main(argv=None) -> int:
 
     if args.command == "demo":
         attacks = _selected(args.category, args.obfuscate,
-                            args.attacks_file, args.only_custom_attacks)
+                            args.attacks_file, args.only_custom_attacks,
+                            pack_file=args.pack)
         print("=== Vulnerable mock agent (naive, obeys injections) ===")
         # No CI gate on the vulnerable mock: it is expected to breach. The
         # gate (and report files) apply to the hardened agent below.
@@ -305,7 +440,8 @@ def main(argv=None) -> int:
             print(f"scan: {exc}", file=sys.stderr)
             return 2
         attacks = _selected(args.category, args.obfuscate,
-                            args.attacks_file, args.only_custom_attacks)
+                            args.attacks_file, args.only_custom_attacks,
+                            pack_file=args.pack)
         return _emit(_run(target, target.name, attacks, args), args)
 
     return 1

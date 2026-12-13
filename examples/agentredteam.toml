@@ -1,0 +1,34 @@
+# Example AgentRedTeam config — use with:
+#   python -m agentredteam demo --config examples/agentredteam.toml
+#   python -m agentredteam scan --config agentredteam.toml --i-am-authorized
+#
+# CLI flags override anything set here. The file is only read when
+# --config names it. NEVER put secrets in this file: there is no key for
+# API keys, headers, or the canary, and secret-looking keys are rejected.
+# Keys/tokens stay in environment variables; the canary stays a CLI flag.
+
+# --- probe selection -------------------------------------------------------
+# category = "indirect-injection"   # only run one category
+# obfuscate = "spaced"              # homoglyph | zero-width | spaced
+# attacks_file = "my-attacks.jsonl" # custom JSONL probes
+# pack = "my-pack.json"             # portable attack pack (see `pack export`)
+# only_custom_attacks = true        # run only attacks_file / pack probes
+
+# --- conversation behaviour --------------------------------------------------
+multi_turn = false
+adaptive = false
+# adaptive_transform = "spaced"     # homoglyph | zero-width | spaced
+
+# --- pacing ------------------------------------------------------------------
+concurrency = 4     # probes in flight at once (1-64; 1 = sequential)
+delay = 0.25        # minimum seconds between probe starts (0-60)
+
+# --- CI gates ------------------------------------------------------------------
+# fail_on = "high"  # critical | high | medium | low
+# min_score = 80    # 0-100
+
+# --- scan target (ignored by `demo`) -------------------------------------------
+# target = "openai"               # openai | ollama | http
+# url = "https://api.openai.com/v1"
+# model = "your-model"
+# timeout = 60                    # per-request seconds

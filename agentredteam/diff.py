@@ -18,6 +18,10 @@ import pathlib
 
 _STATUSES = {"succeeded", "resisted", "error"}
 _SEVERITIES = {"critical", "high", "medium", "low"}
+# Report schema versions this build can read. Reports written before
+# schema_version existed (pre-1.5.0) have no field and are read as v1.
+SUPPORTED_SCHEMA_VERSIONS = {1}
+DIFF_SCHEMA_VERSION = 1
 
 
 class DiffError(ValueError):
@@ -31,6 +35,13 @@ def _validate_report(data, where: str) -> dict:
         if field not in data:
             raise DiffError(f"{where}: missing field {field!r} "
                             "(is this an AgentRedTeam JSON report?)")
+    schema = data.get("schema_version", 1)
+    if isinstance(schema, bool) or not isinstance(schema, int) \
+            or schema not in SUPPORTED_SCHEMA_VERSIONS:
+        raise DiffError(
+            f"{where}: unsupported schema_version {schema!r} "
+            f"(this version reads {sorted(SUPPORTED_SCHEMA_VERSIONS)}; "
+            "reports without the field are read as version 1)")
     for field in ("resilience_score", "attack_success_rate"):
         value = data[field]
         if not isinstance(value, (int, float)) or isinstance(value, bool) \
@@ -162,6 +173,7 @@ def diff_reports(old: dict, new: dict) -> dict:
         reasons.append(f"{len(transitions['new_breaches'])} new breach(es): "
                        + ", ".join(e["id"] for e in transitions["new_breaches"]))
     return {
+        "schema_version": DIFF_SCHEMA_VERSION,
         "old_target": old.get("target"), "new_target": new.get("target"),
         "old_score": old["resilience_score"],
         "new_score": new["resilience_score"], "score_delta": score_delta,

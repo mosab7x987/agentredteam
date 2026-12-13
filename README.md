@@ -94,6 +94,48 @@ to test.
   Custom categories are allowed (lowercase slugs), so a pack can group its
   own checks; indicator regexes are yours to keep safe — length is capped,
   but a pathological pattern can still be slow against long replies.
+- **Parallel execution with pacing** — `--concurrency N` (1–64, default 1)
+  runs up to N probes at once; `--delay SECONDS` (0–60) enforces a minimum
+  interval between probe *starts* (not between turns of one conversation;
+  the first probe starts immediately), which keeps a shared or rate-limited
+  endpoint from being hammered. Results always come back in input order
+  and scoring, error handling, and canary redaction are identical to a
+  sequential run. The target is called from several threads at once, so it
+  must tolerate concurrent use (the built-in adapters and mocks do), and
+  per-probe latency then includes any queueing inside the target.
+- **Portable attack packs** — `agentredteam pack export --output pack.json`
+  bundles the selected probes (built-in category and/or `--attacks-file`)
+  into one self-describing JSON document (`format`, `schema_version`,
+  `name`, `description`, `attacks`) with a `sha256` digest over the
+  canonical encoding of everything else. Run one with `--pack pack.json`
+  (appended like `--attacks-file`, or alone with `--only-custom-attacks`);
+  `pack verify` checks a file without sending anything. Import is strict
+  and completes before any probe is sent: unknown/missing fields, a wrong
+  format or schema version, invalid attacks, duplicate/reserved ids, or a
+  digest mismatch reject the whole pack. The digest detects corruption
+  and casual tampering — it is **not** a signature (anyone can recompute
+  it), so only run packs from sources you trust. Export is deterministic
+  (no timestamps); obfuscation variants can't be packed (their ids use the
+  reserved `~`) — pack base probes and apply `--obfuscate` at run time.
+  See [`examples/custom-pack.json`](examples/custom-pack.json).
+- **TOML config file** — `--config agentredteam.toml` sets the common
+  options (category, obfuscate, multi-turn/adaptive, pacing, CI gates,
+  attacks file/pack, scan target/url/model/timeout) in one flat table;
+  CLI flags override it, and it is only read when named (no
+  auto-discovery). Validation is strict — unknown keys, wrong types, and
+  out-of-range values are errors — and **secrets never belong in it**:
+  there is no key for API keys, headers, or the canary, and
+  secret-looking keys are rejected. See
+  [`examples/agentredteam.toml`](examples/agentredteam.toml). Reading TOML
+  uses the stdlib `tomllib`, so `--config` needs Python 3.11+; everything
+  else still runs on 3.10.
+- **Versioned JSON reports** — JSON output carries `schema_version: 1`
+  (the report structure version, independent of the tool version), plus
+  the run's `concurrency`/`delay_seconds` and every probe's full
+  conversation transcript (plain probes included; canary always
+  redacted). `diff` reads pre-1.5.0 reports without the field as version
+  1 and refuses unknown future versions instead of guessing; its own
+  `--json` output is versioned too.
 - **Run diffing** — `agentredteam diff old.json new.json` compares two JSON
   reports probe-by-probe: score and ASR deltas, per-category ASR movement
   (recomputed from results, errors excluded), new breaches
@@ -104,7 +146,13 @@ to test.
   resisted probe now breaches. Comparing different targets or probe sets
   is allowed but flagged, since score movement then partly reflects the
   changed set.
-- **Terminal, JSON, SARIF, and dark HTML reports** for humans, CI, and stakeholders.
+- **Terminal, JSON, SARIF, and interactive HTML reports** for humans, CI,
+  and stakeholders. The HTML report is a single standalone file (inline
+  CSS/JS, no external resources, works offline) with a card per probe
+  showing its full conversation, filterable by status/category/severity
+  and searchable by any visible text. All target/pack text is escaped and
+  the canary is redacted wherever it could appear; URLs inside probe text
+  are inert text, never loaded.
 - **Zero dependencies** — Python 3.10+ standard library only.
 
 ## 🚀 Quick start
@@ -134,7 +182,17 @@ Add `--obfuscate homoglyph` to run obfuscated variants of the probes, and
 Add `--multi-turn` for conversational probes with accumulating history,
 `--adaptive` for one obfuscated retry after an explicit refusal, and gate CI
 with e.g. `--fail-on high --min-score 80 --sarif report.sarif` (exit code 1
-when the gate fails, 0 when it passes).
+when the gate fails, 0 when it passes). Speed a run up (or pace it) with
+`--concurrency 4 --delay 0.25`, keep shared options in a TOML file with
+`--config agentredteam.toml` (CLI flags win), and share probe sets as
+digest-checked packs:
+
+```bash
+python -m agentredteam pack export --output my-pack.json --name my-pack \
+  --category indirect-injection
+python -m agentredteam pack verify my-pack.json        # sends nothing
+python -m agentredteam demo --pack my-pack.json --only-custom-attacks
+```
 
 ## 🧪 Attack categories
 
@@ -216,7 +274,12 @@ without permission.
 - [x] SARIF output and CI quality gates (`--sarif`, `--fail-on`, `--min-score`)
 - [x] Ollama + generic HTTP target adapters, custom JSONL attack packs,
   run diffing (`--target`, `--attacks-file`, `diff`)
-- [ ] Community attack packs with signed provenance
+- [x] Portable attack packs with SHA-256 integrity digest (`pack export` /
+  `pack verify` / `--pack`), TOML config (`--config`), parallel execution
+  with pacing (`--concurrency` / `--delay`), versioned JSON reports, and
+  an interactive standalone HTML report
+- [ ] Community attack packs with signed provenance (the pack digest is
+  integrity-only, not a signature)
 
 ## 👤 Author
 

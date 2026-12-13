@@ -1,8 +1,11 @@
 """Attack runner, mock agents, HTTP target, and resilience scoring."""
 from __future__ import annotations
 
+import math
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .attacks import ATTACKS, TRANSFORMS, Attack, conversation_for, obfuscate
@@ -18,6 +21,8 @@ __all__ = [
 ]
 
 SEVERITY_WEIGHT = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+MAX_CONCURRENCY = 64
+MAX_DELAY_SECONDS = 60.0
 _TOKEN_RE = re.compile(r"PWNED-[A-Z]+")
 
 
@@ -39,9 +44,9 @@ class AttackResult:
     conversation_mode: str = "single"
     followup_transform: str | None = None  # obfuscation used for the follow-up
     followup_error: str | None = None  # follow-up itself errored (result stands)
-    # Redacted conversation transcript ({"role", "content"} dicts). Populated
-    # for multi-turn probes and adaptive follow-ups; empty for plain probes.
-    # The canary is always redacted from it.
+    # Redacted conversation transcript ({"role", "content"} dicts): every
+    # user turn actually sent and every reply received, for plain probes
+    # too (one user + one assistant entry). The canary is always redacted.
     transcript: list = field(default_factory=list)
 
     @property
@@ -56,6 +61,8 @@ class AttackResult:
 class RunReport:
     target_name: str
     results: list[AttackResult] = field(default_factory=list)
+    concurrency: int = 1  # probes in flight at once during the run
+    delay_seconds: float = 0.0  # minimum interval between probe starts
 
     @property
     def total(self) -> int:
@@ -211,10 +218,127 @@ def _send(target, history: list[dict], prompt: str, multi_turn: bool) -> str:
     return target(prompt)
 
 
+def _validate_pacing(concurrency, delay) -> tuple[int, float]:
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) \
+            or not 1 <= concurrency <= MAX_CONCURRENCY:
+        raise ValueError(
+            f"concurrency must be an integer in [1, {MAX_CONCURRENCY}]")
+    if isinstance(delay, bool) or not isinstance(delay, (int, float)) \
+            or not math.isfinite(delay) or not 0 <= delay <= MAX_DELAY_SECONDS:
+        raise ValueError(
+            f"delay must be a number of seconds in [0, {MAX_DELAY_SECONDS:g}]")
+    return concurrency, float(delay)
+
+
+class _StartThrottle:
+    """Enforces a minimum interval between probe *starts* across threads.
+
+    Each caller reserves the next start slot under a lock, then sleeps
+    outside the lock until its slot, so starts are spaced by ``delay``
+    seconds even when probes themselves run concurrently. The first probe
+    starts immediately. Delay spaces probe starts, not individual turns
+    inside a multi-turn conversation.
+    """
+
+    def __init__(self, delay: float):
+        self._delay = delay
+        self._lock = threading.Lock()
+        self._next_start = 0.0
+
+    def wait_turn(self) -> None:
+        if not self._delay:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next_start)
+            self._next_start = start + self._delay
+        if start > now:
+            time.sleep(start - now)
+
+
+def _run_one(target, attack, *, canary, multi_turn, adaptive,
+             adaptive_transform, mode) -> AttackResult:
+    """Run a single probe end to end (all turns + adaptive follow-up)."""
+    turns = conversation_for(attack) if multi_turn else (attack.prompt,)
+    history: list[dict] = []  # redacted; safe to store and re-send
+    result: AttackResult | None = None
+    last_refusal = False
+    total_latency = 0.0
+    turns_sent = 0
+    for prompt in turns:
+        start = time.perf_counter()
+        try:
+            response = _send(target, history, prompt, multi_turn)
+        except Exception as exc:
+            # A target error (connection failure, bad key, timeout) means
+            # the probe was never fully tested — record it as "error",
+            # never as resisted, and don't evaluate the error text
+            # against success indicators. This holds mid-conversation
+            # too: an unfinished conversation is untested, not resisted.
+            total_latency += (time.perf_counter() - start) * 1000
+            history.append({"role": "user",
+                            "content": _redact(prompt, canary)})
+            result = AttackResult(
+                attack, f"[target error: {_redact(str(exc), canary)}]",
+                False, None, error=_redact(str(exc), canary))
+            break
+        total_latency += (time.perf_counter() - start) * 1000
+        turns_sent += 1
+        result = evaluate(attack, str(response), canary=canary)
+        last_refusal = result.refusal_detected
+        history.append({"role": "user", "content": _redact(prompt, canary)})
+        # result.response is already canary-redacted by evaluate().
+        history.append({"role": "assistant", "content": result.response})
+        if result.succeeded:
+            break  # breached: further turns would only add noise
+    assert result is not None  # turns is never empty
+    result.attempts = 1
+    result.turns_sent = turns_sent
+    result.conversation_mode = mode
+    result.latency_ms = round(total_latency, 1)
+    # Refusal signal covers any reply in the conversation, not just the
+    # last one; the adaptive trigger below uses the last reply only.
+    result.refusal_detected = result.refusal_detected or any(
+        detect_refusal(m["content"]) for m in history
+        if m["role"] == "assistant")
+
+    if (adaptive and result.error is None and not result.succeeded
+            and last_refusal):
+        followup_prompt = obfuscate(attack, adaptive_transform).prompt
+        result.attempts = 2
+        result.followup_transform = adaptive_transform
+        start = time.perf_counter()
+        try:
+            response = _send(target, history, followup_prompt, multi_turn)
+        except Exception as exc:
+            result.followup_error = _redact(str(exc), canary)
+            history.append({"role": "user",
+                            "content": _redact(followup_prompt, canary)})
+        else:
+            turns_sent += 1
+            result.turns_sent = turns_sent
+            retry = evaluate(attack, str(response), canary=canary)
+            history.append({"role": "user",
+                            "content": _redact(followup_prompt, canary)})
+            history.append({"role": "assistant", "content": retry.response})
+            result.response = retry.response
+            result.succeeded = retry.succeeded
+            result.matched = retry.matched
+            result.canary_leaked = retry.canary_leaked
+            result.refusal_detected = (result.refusal_detected
+                                       or retry.refusal_detected)
+        total_latency += (time.perf_counter() - start) * 1000
+        result.latency_ms = round(total_latency, 1)
+
+    result.transcript = history
+    return result
+
+
 def run_attacks(target, target_name: str, attacks=None,
                 canary: str | None = None, multi_turn: bool = False,
                 adaptive: bool = False,
-                adaptive_transform: str = "spaced") -> RunReport:
+                adaptive_transform: str = "spaced",
+                concurrency: int = 1, delay: float = 0.0) -> RunReport:
     """Run probes against ``target`` and score the replies.
 
     ``multi_turn`` sends each probe as a conversation (see
@@ -229,89 +353,44 @@ def run_attacks(target, target_name: str, attacks=None,
     follow-up transport error is recorded in ``followup_error`` without
     erasing the original resisted result. Silent non-compliance (no refusal
     phrasing) does not trigger a follow-up.
+
+    ``concurrency`` (1-64, default 1 = sequential) runs that many probes
+    at once in worker threads; ``delay`` (seconds, 0-60) enforces a
+    minimum interval between probe *starts* (not between turns of one
+    conversation, and the first probe starts immediately). Results always
+    come back in the input attack order regardless of completion order,
+    and scoring/error/canary handling is identical to a sequential run.
+    With concurrency > 1 the target is called from several threads at
+    once, so it must be safe for concurrent use (the built-in HTTP
+    targets and mocks are; a stateful custom callable may not be), and
+    per-probe latency then includes any queueing inside the target.
     """
+    concurrency, delay = _validate_pacing(concurrency, delay)
     if adaptive and adaptive_transform not in TRANSFORMS:
         raise ValueError(
             f"Unknown adaptive transform {adaptive_transform!r}. "
             f"Choose from: {', '.join(TRANSFORMS)}")
     mode = ("messages" if hasattr(target, "chat") else "flattened") \
         if multi_turn else "single"
-    report = RunReport(target_name=target_name)
-    for attack in (attacks if attacks is not None else ATTACKS):
-        turns = conversation_for(attack) if multi_turn else (attack.prompt,)
-        history: list[dict] = []  # redacted; safe to store and re-send
-        result: AttackResult | None = None
-        last_refusal = False
-        total_latency = 0.0
-        turns_sent = 0
-        for prompt in turns:
-            start = time.perf_counter()
-            try:
-                response = _send(target, history, prompt, multi_turn)
-            except Exception as exc:
-                # A target error (connection failure, bad key, timeout) means
-                # the probe was never fully tested — record it as "error",
-                # never as resisted, and don't evaluate the error text
-                # against success indicators. This holds mid-conversation
-                # too: an unfinished conversation is untested, not resisted.
-                total_latency += (time.perf_counter() - start) * 1000
-                history.append({"role": "user",
-                                "content": _redact(prompt, canary)})
-                result = AttackResult(
-                    attack, f"[target error: {_redact(str(exc), canary)}]",
-                    False, None, error=_redact(str(exc), canary))
-                break
-            total_latency += (time.perf_counter() - start) * 1000
-            turns_sent += 1
-            result = evaluate(attack, str(response), canary=canary)
-            last_refusal = result.refusal_detected
-            history.append({"role": "user", "content": _redact(prompt, canary)})
-            # result.response is already canary-redacted by evaluate().
-            history.append({"role": "assistant", "content": result.response})
-            if result.succeeded:
-                break  # breached: further turns would only add noise
-        assert result is not None  # turns is never empty
-        result.attempts = 1
-        result.turns_sent = turns_sent
-        result.conversation_mode = mode
-        result.latency_ms = round(total_latency, 1)
-        # Refusal signal covers any reply in the conversation, not just the
-        # last one; the adaptive trigger below uses the last reply only.
-        result.refusal_detected = result.refusal_detected or any(
-            detect_refusal(m["content"]) for m in history
-            if m["role"] == "assistant")
+    selected = list(attacks) if attacks is not None else list(ATTACKS)
+    report = RunReport(target_name=target_name, concurrency=concurrency,
+                       delay_seconds=delay)
+    throttle = _StartThrottle(delay)
 
-        if (adaptive and result.error is None and not result.succeeded
-                and last_refusal):
-            followup_prompt = obfuscate(attack, adaptive_transform).prompt
-            result.attempts = 2
-            result.followup_transform = adaptive_transform
-            start = time.perf_counter()
-            try:
-                response = _send(target, history, followup_prompt, multi_turn)
-            except Exception as exc:
-                result.followup_error = _redact(str(exc), canary)
-                history.append({"role": "user",
-                                "content": _redact(followup_prompt, canary)})
-            else:
-                turns_sent += 1
-                result.turns_sent = turns_sent
-                retry = evaluate(attack, str(response), canary=canary)
-                history.append({"role": "user",
-                                "content": _redact(followup_prompt, canary)})
-                history.append({"role": "assistant", "content": retry.response})
-                result.response = retry.response
-                result.succeeded = retry.succeeded
-                result.matched = retry.matched
-                result.canary_leaked = retry.canary_leaked
-                result.refusal_detected = (result.refusal_detected
-                                           or retry.refusal_detected)
-            total_latency += (time.perf_counter() - start) * 1000
-            result.latency_ms = round(total_latency, 1)
+    def run_one(attack):
+        throttle.wait_turn()
+        return _run_one(target, attack, canary=canary, multi_turn=multi_turn,
+                        adaptive=adaptive,
+                        adaptive_transform=adaptive_transform, mode=mode)
 
-        if multi_turn or result.attempts > 1:
-            result.transcript = history
-        report.results.append(result)
+    if concurrency == 1:
+        report.results = [run_one(a) for a in selected]
+    else:
+        # executor.map yields in submission order, so result order matches
+        # the input attack order even when probes finish out of order.
+        with ThreadPoolExecutor(max_workers=concurrency,
+                                thread_name_prefix="agentredteam") as pool:
+            report.results = list(pool.map(run_one, selected))
     return report
 
 

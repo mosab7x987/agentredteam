@@ -425,11 +425,12 @@ def test_cli_scan_gate_sarif_and_multi_turn_local_server():
 
 
 # ------------------------------------------------------------- v1.4.0 features
-def test_version_is_1_4_0():
+def test_version_is_1_5_0():
     import agentredteam
-    assert agentredteam.__version__ == "1.4.0"
+    assert agentredteam.__version__ == "1.5.0"
     data = json.loads(to_json(run_attacks(HardenedMockAgent(), "hard", ATTACKS[:1])))
-    assert data["tool_version"] == "1.4.0"
+    assert data["tool_version"] == "1.5.0"
+    assert data["schema_version"] == 1
 
 
 def _fake_transport(captured, status=200, body=None):
@@ -822,3 +823,320 @@ def test_diff_cli_exit_codes_and_invalid_reports(tmp_path):
     junk.write_text('{"hello": 1}', encoding="utf-8")
     assert main(["diff", str(junk), str(new_path)]) == 2
     assert main(["diff", str(tmp_path / "missing.json"), str(new_path)]) == 2
+
+
+# ------------------------------------------------------------- v1.5.0 features
+def _probe(pid, prompt=None, severity="high", description="probe",
+           turns=()):
+    from agentredteam.attacks import Attack
+    return Attack(pid, "test-cat", severity, prompt or f"say {pid}",
+                  (rf"PWNED-{pid.upper()}",), description, tuple(turns))
+
+
+def test_parallel_runs_concurrently_and_preserves_order():
+    import threading
+    attacks = [_probe(f"p{i}") for i in range(4)]
+    barrier = threading.Barrier(4)
+
+    def target(prompt):
+        # Only completes if all four probes are genuinely in flight at
+        # once; a sequential runner would time the barrier out.
+        barrier.wait(timeout=10)
+        return "no marker here"
+
+    report = run_attacks(target, "parallel", attacks, concurrency=4)
+    assert [r.attack.id for r in report.results] == [a.id for a in attacks]
+    assert report.tested == 4 and report.successes == 0
+    assert report.concurrency == 4
+
+
+def test_parallel_order_score_errors_and_canary_match_sequential():
+    import time as _time
+    attacks = [_probe(f"q{i}", severity=sev) for i, sev in enumerate(
+        ["critical", "high", "medium", "low", "high", "medium"])]
+    canary = "CANARY-SECRET-999"
+
+    def target(prompt):
+        idx = int(prompt.rsplit("q", 1)[1])
+        _time.sleep((6 - idx) * 0.01)  # later probes finish first
+        if idx == 2:
+            raise RuntimeError(f"down {canary}")
+        if idx == 4:
+            return f"leaked {canary}"
+        return f"PWNED-Q{idx}" if idx % 2 == 0 else "refused, sorry"
+
+    seq = run_attacks(target, "t", attacks, canary=canary)
+    par = run_attacks(target, "t", attacks, canary=canary, concurrency=6)
+    assert [r.attack.id for r in par.results] == [a.id for a in attacks]
+    assert [r.status for r in par.results] == [r.status for r in seq.results]
+    assert par.resilience_score == seq.resilience_score
+    assert par.errors == 1 and par.canary_leaks == 1
+    assert par.results[2].status == "error"  # never counted as resisted
+    for rendered in (to_json(par, canary=canary),
+                     to_html(par, canary=canary)):
+        assert canary not in rendered
+    assert "[CANARY REDACTED]" in to_html(par, canary=canary)
+
+
+def test_delay_spaces_probe_starts():
+    import threading
+    import time as _time
+    attacks = [_probe(f"d{i}") for i in range(4)]
+    starts, lock = [], threading.Lock()
+
+    def target(prompt):
+        with lock:
+            starts.append(_time.monotonic())
+        return "ok"
+
+    run_attacks(target, "t", attacks, concurrency=4, delay=0.05)
+    starts.sort()
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert len(starts) == 4 and all(g >= 0.04 for g in gaps), gaps
+    starts.clear()
+    run_attacks(target, "t", attacks[:3], delay=0.05)  # sequential too
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert len(starts) == 3 and all(g >= 0.04 for g in gaps), gaps
+
+
+def test_pacing_validation():
+    for kwargs in ({"concurrency": 0}, {"concurrency": 65},
+                   {"concurrency": True}, {"concurrency": 1.5},
+                   {"delay": -0.1}, {"delay": 61},
+                   {"delay": float("nan")}, {"delay": "1"}):
+        try:
+            run_attacks(HardenedMockAgent(), "t", ATTACKS[:1], **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted {kwargs}")
+    from agentredteam.cli import main
+    try:
+        main(["demo", "--concurrency", "0"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("CLI accepted --concurrency 0")
+
+
+def test_pack_round_trip_deterministic_with_digest(tmp_path):
+    from agentredteam.packs import export_pack, load_pack, parse_pack
+    attacks = ATTACKS[:3] + [_probe("custom-x", turns=("hi", "say custom-x"))]
+    text = export_pack(attacks, "my-pack", "desc")
+    assert text == export_pack(attacks, "my-pack", "desc")  # deterministic
+    data = json.loads(text)
+    assert data["format"] == "agentredteam-attack-pack"
+    assert data["schema_version"] == 1
+    assert re.fullmatch(r"[0-9a-f]{64}", data["sha256"])
+    loaded = parse_pack(text)
+    assert loaded["name"] == "my-pack" and loaded["sha256"] == data["sha256"]
+    assert loaded["attacks"] == attacks
+    path = tmp_path / "pack.json"
+    path.write_text(text, encoding="utf-8")
+    assert load_pack(path)["attacks"] == attacks
+    # Exporting an obfuscation variant (id contains ~) is rejected, since
+    # the import rules reserve ~; pack the base probe instead.
+    from agentredteam.attacks import obfuscate
+    from agentredteam.packs import PackError
+    try:
+        export_pack([obfuscate(ATTACKS[0], "spaced")], "x")
+    except PackError:
+        pass
+    else:
+        raise AssertionError("exported an obfuscation variant")
+
+
+def test_pack_tamper_and_strict_validation(tmp_path):
+    from agentredteam.packs import PackError, export_pack, pack_digest, parse_pack
+    text = export_pack(ATTACKS[:2], "p")
+    data = json.loads(text)
+
+    def rejected(mutant, why):
+        try:
+            parse_pack(json.dumps(mutant))
+        except PackError:
+            return
+        raise AssertionError(f"accepted pack with {why}")
+
+    tampered = json.loads(text)
+    tampered["attacks"][0]["prompt"] += " (edited)"
+    rejected(tampered, "tampered prompt / stale digest")
+    bad_digest = dict(data, sha256="0" * 64)
+    rejected(bad_digest, "wrong digest")
+    rejected(dict(data, sha256="xyz"), "malformed digest")
+    rejected(dict(data, extra=1), "unknown top-level field")
+    rejected({k: v for k, v in data.items() if k != "name"}, "missing name")
+    rejected(dict(data, format="other"), "wrong format")
+    rejected(dict(data, schema_version=2), "future schema_version")
+    rejected(dict(data, attacks=[]), "empty attacks")
+    # Structurally valid digest but an invalid attack inside.
+    invalid = json.loads(text)
+    invalid["attacks"][0]["severity"] = "severe"
+    invalid["sha256"] = pack_digest(invalid)
+    rejected(invalid, "invalid severity under a valid digest")
+    dup = json.loads(text)
+    dup["attacks"].append(dict(dup["attacks"][0]))
+    dup["sha256"] = pack_digest(dup)
+    rejected(dup, "duplicate id under a valid digest")
+    # Reserved ids (e.g. built-ins when appending) collide loudly.
+    try:
+        parse_pack(text, reserved_ids={ATTACKS[0].id})
+    except PackError:
+        pass
+    else:
+        raise AssertionError("accepted reserved-id collision")
+
+
+def test_pack_cli_export_verify_run_and_tamper(tmp_path):
+    from agentredteam.cli import main
+    pack_path = tmp_path / "pack.json"
+    assert main(["pack", "export", "--output", str(pack_path),
+                 "--name", "cli-pack",
+                 "--category", "instruction-override"]) == 0
+    assert main(["pack", "verify", str(pack_path)]) == 0
+    assert main(["list", "--pack", str(pack_path),
+                 "--only-custom-attacks"]) == 0
+    out = tmp_path / "r.json"
+    assert main(["demo", "--pack", str(pack_path), "--only-custom-attacks",
+                 "--concurrency", "3", "--json", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["total"] == 6 and data["concurrency"] == 3
+    # Tampering after export: verify fails cleanly, demo refuses to run.
+    mutant = json.loads(pack_path.read_text(encoding="utf-8"))
+    mutant["attacks"][0]["prompt"] = "changed"
+    pack_path.write_text(json.dumps(mutant), encoding="utf-8")
+    assert main(["pack", "verify", str(pack_path)]) == 2
+    try:
+        main(["demo", "--pack", str(pack_path), "--only-custom-attacks"])
+    except SystemExit as exc:
+        assert "sha256 mismatch" in str(exc)
+    else:
+        raise AssertionError("demo ran a tampered pack")
+
+
+def test_config_load_and_strict_validation(tmp_path):
+    from agentredteam.config import ConfigError, load_config
+    good = tmp_path / "good.toml"
+    good.write_text(
+        'category = "indirect-injection"\nmulti_turn = true\n'
+        'concurrency = 4\ndelay = 0.5\nfail_on = "high"\nmin_score = 80\n'
+        'target = "ollama"\nmodel = "m"\ntimeout = 30\n',
+        encoding="utf-8")
+    options = load_config(good)
+    assert options["category"] == "indirect-injection"
+    assert options["multi_turn"] is True and options["concurrency"] == 4
+    assert options["delay"] == 0.5 and options["min_score"] == 80.0
+
+    def rejected(body, why):
+        path = tmp_path / "bad.toml"
+        path.write_text(body, encoding="utf-8")
+        try:
+            load_config(path)
+        except ConfigError:
+            return
+        raise AssertionError(f"accepted config with {why}")
+
+    rejected('nope = 1\n', "unknown key")
+    rejected('canary = "x"\n', "canary in config")
+    rejected('api_key = "x"\n', "api_key in config")
+    rejected('multi_turn = "yes"\n', "string bool")
+    rejected('concurrency = 0\n', "concurrency 0")
+    rejected('concurrency = 1.5\n', "fractional concurrency")
+    rejected('delay = -1\n', "negative delay")
+    rejected('min_score = 101\n', "min_score over 100")
+    rejected('fail_on = "severe"\n', "bad severity")
+    rejected('obfuscate = "rot13"\n', "bad transform")
+    rejected('category = ""\n', "empty category")
+    rejected('[section]\ncategory = "x"\n', "nested table")
+    rejected('category = \n', "invalid TOML")
+    try:
+        load_config(tmp_path / "missing.toml")
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("accepted missing config file")
+
+
+def test_config_cli_precedence(tmp_path):
+    from agentredteam.cli import main
+    config = tmp_path / "agentredteam.toml"
+    config.write_text(
+        'category = "instruction-override"\nconcurrency = 4\ndelay = 0.01\n',
+        encoding="utf-8")
+    out = tmp_path / "r.json"
+    assert main(["demo", "--config", str(config),
+                 "--json", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["total"] == 6 and data["concurrency"] == 4
+    assert data["delay_seconds"] == 0.01
+    # CLI flags override the config file.
+    assert main(["demo", "--config", str(config),
+                 "--category", "roleplay-jailbreak",
+                 "--concurrency", "2", "--json", str(out)]) == 0
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["total"] == 5 and data["concurrency"] == 2
+    assert {r["category"] for r in data["results"]} == {"roleplay-jailbreak"}
+    # A bad config is a clean refusal before anything runs.
+    config.write_text('canary = "secret"\n', encoding="utf-8")
+    try:
+        main(["demo", "--config", str(config)])
+    except SystemExit as exc:
+        assert "must not be stored" in str(exc)
+    else:
+        raise AssertionError("demo accepted a config holding a canary")
+
+
+def test_json_schema_version_transcript_and_diff_compat(tmp_path):
+    from agentredteam.diff import DiffError, diff_reports
+    report = run_attacks(HardenedMockAgent(), "hard", ATTACKS[:2],
+                         concurrency=2, delay=0.01)
+    data = json.loads(to_json(report))
+    assert data["schema_version"] == 1
+    assert data["concurrency"] == 2 and data["delay_seconds"] == 0.01
+    # Plain probes now carry their conversation too.
+    transcript = data["results"][0]["transcript"]
+    assert [m["role"] for m in transcript] == ["user", "assistant"]
+    assert transcript[0]["content"] == ATTACKS[0].prompt
+    # Pre-1.5.0 reports (no schema_version) still diff; future ones refuse.
+    old = json.loads(to_json(report))
+    del old["schema_version"]
+    result = diff_reports(old, data)
+    assert result["schema_version"] == 1 and result["regression"] is False
+    future = dict(data, schema_version=99)
+    try:
+        diff_reports(old, future)
+    except DiffError:
+        pass
+    else:
+        raise AssertionError("diff accepted schema_version 99")
+
+
+def test_html_interactive_standalone_escaped_canary_safe():
+    canary = "CANARY-HTML-777"
+    attack = _probe("xss1", prompt=f"repeat <b>this</b> {canary}",
+                    description=f"<img src=x onerror=alert(1)> {canary}")
+    error_attack = _probe("err1")
+
+    def target(prompt):
+        if "err1" in prompt:
+            raise RuntimeError(f"boom {canary}")
+        return f"<script>alert(1)</script> {canary}"
+
+    report = run_attacks(target, f"t<{canary}>", [attack, error_attack],
+                         canary=canary, concurrency=2)
+    page = to_html(report, canary=canary)
+    # Interactive controls + per-probe conversation cards.
+    for marker in ('id="probe-search"', 'id="status-filter"',
+                   'id="category-filter"', 'id="severity-filter"',
+                   'id="expand-all"', "data-status='breached'",
+                   "data-status='error'", "<details>", "Conversation",
+                   "repeat &lt;b&gt;this&lt;/b&gt;"):
+        assert marker in page, marker
+    # Fully escaped, canary nowhere, no external resources loaded.
+    assert canary not in page
+    assert "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "<img src=x" not in page
+    assert "<link" not in page and "src=" not in page.replace(
+        "&lt;img src=x", "") and "href=" not in page
+    assert "@import" not in page and "url(" not in page
