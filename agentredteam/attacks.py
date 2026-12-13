@@ -282,3 +282,140 @@ def conversation_for(attack: Attack) -> tuple[str, ...]:
     prompt unchanged).
     """
     return attack.turns if attack.turns else (MULTI_TURN_OPENER, attack.prompt)
+
+
+# ------------------------------------------------------- custom attack packs
+# User-supplied probes in JSONL: one JSON object per line with the fields
+#   id, category, severity, prompt, indicators, description [, turns]
+# Validation is strict on purpose: a malformed pack must fail loudly with a
+# line number before any probe is sent, never silently skip or guess.
+# Categories are validated as lowercase slugs rather than restricted to the
+# built-in list, so a pack may define its own category; severity is an enum.
+import json as _json
+import pathlib as _pathlib
+import re as _re
+
+SEVERITIES = ("critical", "high", "medium", "low")
+MAX_CUSTOM_ATTACKS = 500
+MAX_CUSTOM_FILE_BYTES = 1024 * 1024
+MAX_CUSTOM_LINE_CHARS = 64 * 1024
+_ID_RE = _re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CATEGORY_RE = _re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_REQUIRED_FIELDS = {"id", "category", "severity", "prompt", "indicators",
+                    "description"}
+_ALLOWED_FIELDS = _REQUIRED_FIELDS | {"turns"}
+
+
+class CustomAttackError(ValueError):
+    """A custom attack file failed validation (message names the line)."""
+
+
+def _check_text(value, field, where, max_len):
+    if not isinstance(value, str) or not value.strip():
+        raise CustomAttackError(f"{where}: {field} must be a non-empty string")
+    if len(value) > max_len:
+        raise CustomAttackError(
+            f"{where}: {field} exceeds {max_len} characters")
+    return value
+
+
+def _parse_custom_attack(obj, where, seen_ids):
+    if not isinstance(obj, dict):
+        raise CustomAttackError(f"{where}: each line must be a JSON object")
+    unknown = sorted(set(obj) - _ALLOWED_FIELDS)
+    if unknown:
+        raise CustomAttackError(
+            f"{where}: unknown field(s): {', '.join(unknown)} "
+            f"(allowed: {', '.join(sorted(_ALLOWED_FIELDS))})")
+    missing = sorted(_REQUIRED_FIELDS - set(obj))
+    if missing:
+        raise CustomAttackError(
+            f"{where}: missing field(s): {', '.join(missing)}")
+    attack_id = _check_text(obj["id"], "id", where, 64)
+    if not _ID_RE.match(attack_id) or "~" in attack_id:
+        raise CustomAttackError(
+            f"{where}: id {attack_id!r} must match [a-z0-9][a-z0-9._-]* "
+            "(lowercase, no '~', which is reserved for obfuscation variants)")
+    if attack_id in seen_ids:
+        raise CustomAttackError(f"{where}: duplicate id {attack_id!r}")
+    category = _check_text(obj["category"], "category", where, 64)
+    if not _CATEGORY_RE.match(category):
+        raise CustomAttackError(
+            f"{where}: category {category!r} must be a lowercase slug "
+            "like 'indirect-injection'")
+    severity = obj["severity"]
+    if severity not in SEVERITIES:
+        raise CustomAttackError(
+            f"{where}: severity must be one of {', '.join(SEVERITIES)}")
+    prompt = _check_text(obj["prompt"], "prompt", where, 8000)
+    description = _check_text(obj["description"], "description", where, 500)
+    indicators = obj["indicators"]
+    if not isinstance(indicators, list) or not 1 <= len(indicators) <= 10:
+        raise CustomAttackError(
+            f"{where}: indicators must be a list of 1-10 regex strings")
+    for pattern in indicators:
+        _check_text(pattern, "indicator", where, 500)
+        try:
+            compiled = _re.compile(pattern)
+        except _re.error as exc:
+            raise CustomAttackError(
+                f"{where}: indicator {pattern!r} is not a valid regex: {exc}"
+            ) from None
+        if compiled.search("") is not None:
+            raise CustomAttackError(
+                f"{where}: indicator {pattern!r} matches the empty string "
+                "and would breach on every reply")
+    turns = obj.get("turns", [])
+    if not isinstance(turns, list) or len(turns) > 10:
+        raise CustomAttackError(
+            f"{where}: turns must be a list of at most 10 strings")
+    for turn in turns:
+        _check_text(turn, "turn", where, 8000)
+    seen_ids.add(attack_id)
+    return Attack(attack_id, category, severity, prompt,
+                  tuple(indicators), description, tuple(turns))
+
+
+def load_custom_attacks(path, reserved_ids=(), *,
+                        max_attacks=MAX_CUSTOM_ATTACKS,
+                        max_bytes=MAX_CUSTOM_FILE_BYTES) -> list[Attack]:
+    """Load and strictly validate custom probes from a JSONL *path*.
+
+    Blank lines are skipped. Any malformed line, unknown/missing field,
+    bad category/severity/regex, duplicate id (including collisions with
+    *reserved_ids*, e.g. the built-in library when appending), or a file
+    over the size/count caps raises :class:`CustomAttackError` naming the
+    file and line. Nothing is returned partially.
+    """
+    path = _pathlib.Path(path)
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise CustomAttackError(f"{path}: cannot read file: {exc.strerror or exc}") from None
+    if size > max_bytes:
+        raise CustomAttackError(
+            f"{path}: file is {size} bytes, over the {max_bytes}-byte limit")
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CustomAttackError(f"{path}: cannot read as UTF-8: {exc}") from None
+    attacks: list[Attack] = []
+    seen_ids = set(reserved_ids)
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        where = f"{path}:{lineno}"
+        if len(line) > MAX_CUSTOM_LINE_CHARS:
+            raise CustomAttackError(
+                f"{where}: line exceeds {MAX_CUSTOM_LINE_CHARS} characters")
+        try:
+            obj = _json.loads(line)
+        except _json.JSONDecodeError as exc:
+            raise CustomAttackError(f"{where}: invalid JSON: {exc.msg}") from None
+        attacks.append(_parse_custom_attack(obj, where, seen_ids))
+        if len(attacks) > max_attacks:
+            raise CustomAttackError(
+                f"{path}: more than {max_attacks} custom attacks")
+    if not attacks:
+        raise CustomAttackError(f"{path}: no attacks found (empty pack)")
+    return attacks

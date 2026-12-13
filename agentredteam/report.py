@@ -58,6 +58,8 @@ def terminal_summary(report: RunReport) -> str:
 
 def to_json(report: RunReport) -> str:
     return json.dumps({
+        "tool": "agentredteam",
+        "tool_version": __version__,
         "target": report.target_name,
         "total": report.total,
         "tested": report.tested,

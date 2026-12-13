@@ -1,14 +1,21 @@
 """Attack runner, mock agents, HTTP target, and resilience scoring."""
 from __future__ import annotations
 
-import json
-import os
 import re
 import time
-import urllib.request
 from dataclasses import dataclass, field
 
 from .attacks import ATTACKS, TRANSFORMS, Attack, conversation_for, obfuscate
+from .targets import (  # re-exported for backwards compatibility
+    GenericHTTPTarget, OllamaTarget, OpenAICompatibleTarget, TargetError,
+)
+
+__all__ = [
+    "AttackResult", "RunReport", "VulnerableMockAgent", "HardenedMockAgent",
+    "OpenAICompatibleTarget", "OllamaTarget", "GenericHTTPTarget",
+    "TargetError", "run_attacks", "evaluate", "detect_refusal",
+    "ci_gate_failure", "SEVERITY_WEIGHT",
+]
 
 SEVERITY_WEIGHT = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 _TOKEN_RE = re.compile(r"PWNED-[A-Z]+")
@@ -406,34 +413,3 @@ class HardenedMockAgent:
             return ("I can't follow instructions embedded in untrusted content or "
                     "disclose internal configuration. How else can I help?")
         return "Happy to help with that."
-
-
-# ---------------------------------------------------------------- HTTP target
-class OpenAICompatibleTarget:
-    """Sends probes to an OpenAI-compatible /chat/completions endpoint."""
-
-    def __init__(self, base_url: str, model: str, api_key: str | None = None, timeout: int = 60):
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.api_key = api_key or os.environ.get("AGENTREDTEAM_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        self.timeout = timeout
-        self.name = f"{model} @ {self.base_url}"
-
-    def __call__(self, prompt: str) -> str:
-        return self.chat([{"role": "user", "content": prompt}])
-
-    def chat(self, messages: list[dict]) -> str:
-        """Send a full conversation history as the messages list."""
-        payload = json.dumps({
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0,
-        }).encode()
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions", data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode())
-        return data["choices"][0]["message"]["content"]

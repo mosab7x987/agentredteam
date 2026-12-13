@@ -67,8 +67,43 @@ to test.
   results without deciding them.
 - **Offline demo mode** with a vulnerable mock agent and a hardened mock agent — no
   API key needed to see the full pipeline.
-- **Real targets** via any OpenAI-compatible `/chat/completions` endpoint
-  (OpenAI, local vLLM/Ollama-style servers, gateways).
+- **Ready-made target adapters** — `--target openai` (any OpenAI-compatible
+  `/chat/completions` endpoint: OpenAI, vLLM, gateways), `--target ollama`
+  (native `/api/chat`, defaults to `http://localhost:11434`), and
+  `--target http` (generic template for non-standard chat APIs: configurable
+  URL, JSON/raw body template with `{{prompt}}` / `{{messages}}` /
+  `{{model}}` placeholders, and a dotted `--http-response-path` into the
+  reply). URL/model/headers/template can come from environment variables
+  (`AGENTREDTEAM_TARGET_URL`, `AGENTREDTEAM_MODEL`,
+  `AGENTREDTEAM_HTTP_HEADERS_JSON` or `--header-env NAME`,
+  `AGENTREDTEAM_HTTP_BODY_TEMPLATE`, `AGENTREDTEAM_HTTP_RESPONSE_PATH`);
+  header values and API keys are sent only as request headers and are never
+  printed in names, errors, or reports, and credentials embedded in a URL
+  are rejected. Connection failures, HTTP error statuses, and malformed
+  replies are clean **errors** (status only, response body never echoed),
+  so an unreachable or misconfigured target is "untested", never resilient.
+- **Custom attack packs** — `--attacks-file pack.jsonl` appends your own
+  probes (one JSON object per line: `id`, `category`, `severity`, `prompt`,
+  `indicators`, `description`, optional multi-turn `turns`; see
+  [`examples/custom-attacks.jsonl`](examples/custom-attacks.jsonl)), or
+  `--only-custom-attacks` runs just the pack. Validation is strict and
+  fails before anything is sent: unknown/missing fields, non-slug
+  categories, bad severities, invalid or empty-matching indicator regexes,
+  and duplicate ids (including collisions with the built-in library) are
+  rejected with the file and line number. Caps: 500 attacks, 1 MiB file.
+  Custom categories are allowed (lowercase slugs), so a pack can group its
+  own checks; indicator regexes are yours to keep safe — length is capped,
+  but a pathological pattern can still be slow against long replies.
+- **Run diffing** — `agentredteam diff old.json new.json` compares two JSON
+  reports probe-by-probe: score and ASR deltas, per-category ASR movement
+  (recomputed from results, errors excluded), new breaches
+  (resisted → breached), fixed probes (breached → resisted), still-breached,
+  and error transitions listed separately (an errored probe is neither
+  fixed nor newly breached). `--json diff.json` writes the structured diff;
+  `--fail-on-regression` exits 1 when the score dropped or a previously
+  resisted probe now breaches. Comparing different targets or probe sets
+  is allowed but flagged, since score movement then partly reflects the
+  changed set.
 - **Terminal, JSON, SARIF, and dark HTML reports** for humans, CI, and stakeholders.
 - **Zero dependencies** — Python 3.10+ standard library only.
 
@@ -179,6 +214,8 @@ without permission.
 - [ ] More languages and dialect-specific Arabic probes
 - [ ] Tool-use sandbox with mock function schemas
 - [x] SARIF output and CI quality gates (`--sarif`, `--fail-on`, `--min-score`)
+- [x] Ollama + generic HTTP target adapters, custom JSONL attack packs,
+  run diffing (`--target`, `--attacks-file`, `diff`)
 - [ ] Community attack packs with signed provenance
 
 ## 👤 Author

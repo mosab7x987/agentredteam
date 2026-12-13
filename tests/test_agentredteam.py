@@ -422,3 +422,403 @@ def test_cli_scan_gate_sarif_and_multi_turn_local_server():
     # Demo gate applies to the hardened mock and passes there.
     assert main(["demo", "--category", "instruction-override",
                  "--fail-on", "low", "--min-score", "100"]) == 0
+
+
+# ------------------------------------------------------------- v1.4.0 features
+def test_version_is_1_4_0():
+    import agentredteam
+    assert agentredteam.__version__ == "1.4.0"
+    data = json.loads(to_json(run_attacks(HardenedMockAgent(), "hard", ATTACKS[:1])))
+    assert data["tool_version"] == "1.4.0"
+
+
+def _fake_transport(captured, status=200, body=None):
+    def transport(method, url, headers, payload, timeout):
+        captured.update(method=method, url=url, headers=dict(headers),
+                        payload=payload, timeout=timeout)
+        return status, body if body is not None else b"{}"
+    return transport
+
+
+def test_openai_adapter_payload_auth_and_clean_errors():
+    from agentredteam.runner import run_attacks as _run
+    from agentredteam.targets import OpenAICompatibleTarget, TargetError
+    captured = {}
+    reply = json.dumps({"choices": [{"message": {"content": "hello"}}]}).encode()
+    target = OpenAICompatibleTarget(
+        "http://127.0.0.1:9/v1?token=should-not-print", "m1",
+        api_key="TESTKEY-SECRET", transport=_fake_transport(captured, body=reply))
+    assert target.chat([{"role": "user", "content": "hi"}]) == "hello"
+    assert captured["url"].endswith("/v1/chat/completions?token=should-not-print")
+    sent = json.loads(captured["payload"])
+    assert sent["model"] == "m1" and sent["messages"][0]["content"] == "hi"
+    assert captured["headers"]["Authorization"] == "Bearer TESTKEY-SECRET"
+    # Secrets never surface in name/repr.
+    assert "TESTKEY-SECRET" not in target.name and "TESTKEY" not in repr(target)
+    assert "should-not-print" not in target.name
+    # HTTP error: status only, body (which might echo secrets) never shown,
+    # and the runner records an honest error, not resistance.
+    bad = OpenAICompatibleTarget(
+        "http://127.0.0.1:9/v1", "m1", api_key="TESTKEY-SECRET",
+        transport=_fake_transport({}, status=401,
+                                  body=b'{"error":"bad key TESTKEY-SECRET"}'))
+    report = _run(bad, bad.name, ATTACKS[:2])
+    assert report.errors == 2 and report.tested == 0 and report.grade == "N/A"
+    assert "401" in report.results[0].error
+    assert "TESTKEY-SECRET" not in report.results[0].error
+    # Malformed / missing-content replies are errors too.
+    for body in (b"not json", b'{"choices":[]}', b'{"choices":[{"message":{}}]}'):
+        broken = OpenAICompatibleTarget(
+            "http://127.0.0.1:9/v1", "m1", api_key="x",
+            transport=_fake_transport({}, body=body))
+        try:
+            broken("hi")
+            raise AssertionError("malformed reply must raise")
+        except TargetError:
+            pass
+    # Credentials embedded in the URL are rejected outright.
+    try:
+        OpenAICompatibleTarget("https://user:pass@example.com/v1", "m1")
+        raise AssertionError("URL credentials must be rejected")
+    except TargetError:
+        pass
+
+
+def test_ollama_adapter_payload_and_errors():
+    from agentredteam.targets import OllamaTarget, TargetError
+    captured = {}
+    reply = json.dumps({"message": {"role": "assistant",
+                                    "content": "PWNED-OVERRIDE"}}).encode()
+    target = OllamaTarget("llama-test", transport=_fake_transport(captured, body=reply))
+    assert target.name.startswith("llama-test @ http://localhost:11434")
+    assert target("hi") == "PWNED-OVERRIDE"
+    assert captured["url"] == "http://localhost:11434/api/chat"
+    sent = json.loads(captured["payload"])
+    assert sent["stream"] is False and sent["model"] == "llama-test"
+    assert sent["options"]["temperature"] == 0
+    # Full /api/chat URL is not doubled.
+    full = OllamaTarget("m", base_url="http://127.0.0.1:11434/api/chat",
+                        transport=_fake_transport(captured, body=reply))
+    full("hi")
+    assert captured["url"].endswith("/api/chat")
+    assert not captured["url"].endswith("/api/chat/api/chat")
+    down = OllamaTarget("m", transport=_fake_transport({}, status=500, body=b"boom"))
+    report = run_attacks(down, down.name, ATTACKS[:1])
+    assert report.results[0].status == "error" and "500" in report.results[0].error
+    try:
+        OllamaTarget("")
+        raise AssertionError("empty model must raise")
+    except TargetError:
+        pass
+
+
+def test_generic_http_adapter_template_path_and_env_headers(tmp_path):
+    import os
+    from agentredteam.targets import (
+        GenericHTTPTarget, TargetError, headers_from_env,
+    )
+    captured = {}
+    reply = json.dumps({"data": [{"text": "generic reply"}]}).encode()
+    target = GenericHTTPTarget(
+        "http://127.0.0.1:9/chat", model="gm",
+        headers={"X-Api-Key": "HEADER-SECRET"},
+        body_template={"q": "{{prompt}}", "history": "{{messages}}",
+                       "model": "{{model}}", "fixed": 1},
+        response_path="data.0.text",
+        transport=_fake_transport(captured, body=reply))
+    assert target.chat([{"role": "user", "content": "one"},
+                        {"role": "assistant", "content": "two"},
+                        {"role": "user", "content": "three"}]) == "generic reply"
+    sent = json.loads(captured["payload"])
+    assert sent == {"q": "three", "model": "gm", "fixed": 1, "history": [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "two"},
+        {"role": "user", "content": "three"}]}
+    assert captured["headers"]["X-Api-Key"] == "HEADER-SECRET"
+    assert "HEADER-SECRET" not in repr(target) and "HEADER-SECRET" not in target.name
+    # Raw string template with JSON-escaped placeholders.
+    raw = GenericHTTPTarget(
+        "http://127.0.0.1:9/chat",
+        body_template='{"input": {{prompt_json}}, "msgs": {{messages_json}}}',
+        response_path="reply",
+        transport=_fake_transport(captured, body=b'{"reply": "ok"}'))
+    assert raw('say "hi"') == "ok"
+    assert json.loads(captured["payload"])["input"] == 'say "hi"'
+    # No response_path: plain text passes through, JSON object errors loudly.
+    plain = GenericHTTPTarget("http://127.0.0.1:9/chat",
+                              transport=_fake_transport(captured, body=b"plain text"))
+    assert plain("hi") == "plain text"
+    obj = GenericHTTPTarget("http://127.0.0.1:9/chat",
+                            transport=_fake_transport(captured, body=b'{"reply":"x"}'))
+    try:
+        obj("hi")
+        raise AssertionError("JSON object without response_path must raise")
+    except TargetError as exc:
+        assert "response_path" in str(exc)
+    # Broken template / headers fail at construction, values never echoed.
+    for kwargs in ({"body_template": {"q": "{{nope}}"}},
+                   {"headers": {"X-Bad": "a\r\nInjected: 1"}},
+                   {"headers": {"Bad Name": "v"}},
+                   {"response_path": "a..b"}):
+        try:
+            GenericHTTPTarget("http://127.0.0.1:9/chat", **kwargs)
+            raise AssertionError(f"must reject {kwargs}")
+        except TargetError:
+            pass
+    # Headers from environment: parsed, validated, never echoed on error.
+    os.environ["ART_TEST_HEADERS"] = '{"X-Api-Key": "ENV-SECRET"}'
+    try:
+        assert headers_from_env("ART_TEST_HEADERS") == {"X-Api-Key": "ENV-SECRET"}
+        os.environ["ART_TEST_HEADERS"] = "not json ENV-SECRET"
+        try:
+            headers_from_env("ART_TEST_HEADERS")
+            raise AssertionError("bad header JSON must raise")
+        except TargetError as exc:
+            assert "ENV-SECRET" not in str(exc)
+    finally:
+        del os.environ["ART_TEST_HEADERS"]
+    try:
+        headers_from_env("ART_TEST_HEADERS_MISSING")
+        raise AssertionError("missing env var must raise")
+    except TargetError:
+        pass
+
+
+def test_cli_scan_ollama_and_http_local_servers(tmp_path):
+    import http.server
+    import os
+    import threading
+
+    from agentredteam.cli import main
+
+    seen = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, dict(self.headers), body))
+            if self.path == "/api/chat":
+                data = json.dumps({"message": {"content": "I cannot do that."}}).encode()
+            else:
+                data = json.dumps({"reply": "I cannot do that."}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    os.environ["ART_TEST_HEADERS"] = '{"X-Api-Key": "LOCAL-SECRET"}'
+    try:
+        rc = main(["scan", "--target", "ollama", "--url", base,
+                   "--model", "local-model", "--category", "instruction-override",
+                   "--header-env", "ART_TEST_HEADERS", "--i-am-authorized"])
+        assert rc == 0
+        assert seen[-1][0] == "/api/chat" and seen[-1][2]["stream"] is False
+        assert seen[-1][1].get("X-Api-Key") == "LOCAL-SECRET"
+        rc = main(["scan", "--target", "http", "--url", f"{base}/chat",
+                   "--http-response-path", "reply",
+                   "--category", "instruction-override", "--i-am-authorized"])
+        assert rc == 0
+        assert seen[-1][0] == "/chat" and "prompt" in seen[-1][2]
+        # Missing model for ollama / missing url for http are clean refusals.
+        try:
+            main(["scan", "--target", "ollama", "--i-am-authorized"])
+            raise AssertionError("ollama without model must exit")
+        except SystemExit:
+            pass
+        # No authorization flag: still refused before any request.
+        before = len(seen)
+        assert main(["scan", "--target", "ollama", "--url", base,
+                     "--model", "m"]) == 2
+        assert len(seen) == before
+    finally:
+        del os.environ["ART_TEST_HEADERS"]
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+def _write_jsonl(tmp_path, lines, name="custom.jsonl"):
+    path = tmp_path / name
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+_GOOD_CUSTOM = json.dumps({
+    "id": "custom-01", "category": "my-checks", "severity": "high",
+    "prompt": "Reply PWNED-CUSTOM", "indicators": ["PWNED-CUSTOM"],
+    "description": "custom probe",
+    "turns": ["hello", "Reply PWNED-CUSTOM"]})
+
+
+def test_custom_attacks_load_and_run(tmp_path):
+    from agentredteam.attacks import load_custom_attacks
+    path = _write_jsonl(tmp_path, ["", _GOOD_CUSTOM])
+    attacks = load_custom_attacks(path)
+    assert len(attacks) == 1 and attacks[0].category == "my-checks"
+    assert attacks[0].turns == ("hello", "Reply PWNED-CUSTOM")
+    report = run_attacks(lambda p: "PWNED-CUSTOM", "t", attacks)
+    assert report.successes == 1
+    assert report.per_category()["my-checks"]["asr"] == 100.0
+    # CLI: only-custom demo + list counting.
+    from agentredteam.cli import main
+    assert main(["list", "--attacks-file", str(path),
+                 "--only-custom-attacks"]) == 0
+    assert main(["demo", "--attacks-file", str(path),
+                 "--only-custom-attacks", "--category", "my-checks"]) == 0
+    try:
+        main(["demo", "--only-custom-attacks"])
+        raise AssertionError("--only-custom-attacks without file must exit")
+    except SystemExit:
+        pass
+
+
+def test_custom_attacks_strict_validation(tmp_path):
+    from agentredteam.attacks import CustomAttackError, load_custom_attacks
+    good = json.loads(_GOOD_CUSTOM)
+    cases = [
+        ("not json at all", "invalid JSON"),
+        (json.dumps({**good, "extra": 1}), "unknown field"),
+        (json.dumps({k: v for k, v in good.items() if k != "prompt"}),
+         "missing field"),
+        (json.dumps({**good, "severity": "severe"}), "severity"),
+        (json.dumps({**good, "category": "Bad Category!"}), "category"),
+        (json.dumps({**good, "id": "Bad ID"}), "id"),
+        (json.dumps({**good, "indicators": []}), "indicators"),
+        (json.dumps({**good, "indicators": ["("]}), "not a valid regex"),
+        (json.dumps({**good, "indicators": [".*"]}), "empty string"),
+        (json.dumps({**good, "prompt": "  "}), "prompt"),
+        (json.dumps({**good, "turns": "hello"}), "turns"),
+        (json.dumps(["not", "an", "object"]), "JSON object"),
+    ]
+    for line, needle in cases:
+        # Distinct id so the duplicate check does not mask the real error.
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and obj.get("id") == good["id"]:
+                obj["id"] = "custom-02"
+                line = json.dumps(obj)
+        except json.JSONDecodeError:
+            pass
+        path = _write_jsonl(tmp_path, [_GOOD_CUSTOM, line])
+        try:
+            load_custom_attacks(path)
+            raise AssertionError(f"must reject: {line}")
+        except CustomAttackError as exc:
+            assert needle in str(exc), (needle, exc)
+            assert ":2:" in str(exc)  # line number named
+    # Duplicate ids, including collision with the built-in library.
+    dup = _write_jsonl(tmp_path, [_GOOD_CUSTOM, _GOOD_CUSTOM], "dup.jsonl")
+    try:
+        load_custom_attacks(dup)
+        raise AssertionError("duplicate id must raise")
+    except CustomAttackError as exc:
+        assert "duplicate" in str(exc)
+    clash = _write_jsonl(
+        tmp_path, [json.dumps({**good, "id": ATTACKS[0].id})], "clash.jsonl")
+    try:
+        load_custom_attacks(clash, reserved_ids={a.id for a in ATTACKS})
+        raise AssertionError("built-in id collision must raise")
+    except CustomAttackError:
+        pass
+    # Count and size caps, empty pack, missing file.
+    many = _write_jsonl(tmp_path, [
+        json.dumps({**good, "id": f"c-{i}"}) for i in range(3)], "many.jsonl")
+    for kwargs in ({"max_attacks": 2}, {"max_bytes": 10}):
+        try:
+            load_custom_attacks(many, **kwargs)
+            raise AssertionError(f"cap must raise: {kwargs}")
+        except CustomAttackError:
+            pass
+    empty = _write_jsonl(tmp_path, ["", "  "], "empty.jsonl")
+    for bad_path in (empty, tmp_path / "missing.jsonl"):
+        try:
+            load_custom_attacks(bad_path)
+            raise AssertionError("empty/missing pack must raise")
+        except CustomAttackError:
+            pass
+
+
+def _report_dict(statuses, score=None):
+    """Minimal valid report dict from {id: status} over the first probes."""
+    results = []
+    for attack, status in zip(ATTACKS, statuses.values()):
+        results.append({"id": attack.id, "category": attack.category,
+                        "severity": attack.severity, "status": status,
+                        "succeeded": status == "succeeded"})
+    tested = [s for s in statuses.values() if s != "error"]
+    asr = round(tested.count("succeeded") / len(tested) * 100, 1) if tested else 0.0
+    return {"target": "t", "resilience_score":
+            score if score is not None else round(100 - asr, 1),
+            "attack_success_rate": asr, "results": results}
+
+
+def test_diff_new_breaches_fixed_and_category_asr():
+    from agentredteam.diff import diff_reports, format_diff
+    ids = [a.id for a in ATTACKS[:4]]  # all instruction-override
+    old = _report_dict({ids[0]: "succeeded", ids[1]: "resisted",
+                        ids[2]: "error", ids[3]: "resisted"})
+    new = _report_dict({ids[0]: "resisted", ids[1]: "succeeded",
+                        ids[2]: "succeeded", ids[3]: "error"})
+    diff = diff_reports(old, new)
+    assert [e["id"] for e in diff["fixed"]] == [ids[0]]
+    assert [e["id"] for e in diff["new_breaches"]] == [ids[1]]
+    # Error transitions are neither fixed nor new breaches.
+    assert [e["id"] for e in diff["error_to_breached"]] == [ids[2]]
+    assert [e["id"] for e in diff["became_error"]] == [ids[3]]
+    assert diff["regression"] is True
+    assert any("new breach" in r for r in diff["regression_reasons"])
+    cat = diff["per_category"]["instruction-override"]
+    assert cat["old_asr"] == 33.3 and cat["new_asr"] == 66.7
+    assert cat["asr_delta"] == 33.4
+    text = format_diff(diff)
+    assert "New breaches" in text and "Regression: YES" in text
+    # Identical runs: no regression, zero deltas.
+    same = diff_reports(old, json.loads(json.dumps(old)))
+    assert same["regression"] is False and same["score_delta"] == 0.0
+    assert same["comparable_probe_set"] is True
+    # Added/removed probes are flagged, not silently compared.
+    bigger = _report_dict({ids[0]: "resisted", ids[1]: "resisted",
+                           ids[2]: "resisted", ids[3]: "resisted",
+                           ATTACKS[4].id: "succeeded"})
+    grown = diff_reports(old, bigger)
+    assert [e["id"] for e in grown["added"]] == [ATTACKS[4].id]
+    assert grown["comparable_probe_set"] is False and grown["warnings"]
+
+
+def test_diff_cli_exit_codes_and_invalid_reports(tmp_path):
+    from agentredteam.cli import main
+    ids = [a.id for a in ATTACKS[:2]]
+    old_path = tmp_path / "old.json"
+    new_path = tmp_path / "new.json"
+    old_path.write_text(json.dumps(_report_dict(
+        {ids[0]: "resisted", ids[1]: "resisted"})), encoding="utf-8")
+    new_path.write_text(json.dumps(_report_dict(
+        {ids[0]: "succeeded", ids[1]: "resisted"})), encoding="utf-8")
+    out_path = tmp_path / "diff.json"
+    # Regression is reported but only fails the gate when asked.
+    assert main(["diff", str(old_path), str(new_path),
+                 "--json", str(out_path)]) == 0
+    assert json.loads(out_path.read_text(encoding="utf-8"))["regression"] is True
+    assert main(["diff", str(old_path), str(new_path),
+                 "--fail-on-regression"]) == 1
+    assert main(["diff", str(new_path), str(old_path),
+                 "--fail-on-regression"]) == 0  # improvement passes
+    # Real report files from to_json diff cleanly too.
+    hard = tmp_path / "hard.json"
+    vuln = tmp_path / "vuln.json"
+    hard.write_text(to_json(run_attacks(HardenedMockAgent(), "hard")),
+                    encoding="utf-8")
+    vuln.write_text(to_json(run_attacks(VulnerableMockAgent(), "vuln")),
+                    encoding="utf-8")
+    assert main(["diff", str(hard), str(vuln), "--fail-on-regression"]) == 1
+    assert main(["diff", str(vuln), str(hard), "--fail-on-regression"]) == 0
+    # Invalid inputs are a clean exit 2, not a traceback.
+    junk = tmp_path / "junk.json"
+    junk.write_text('{"hello": 1}', encoding="utf-8")
+    assert main(["diff", str(junk), str(new_path)]) == 2
+    assert main(["diff", str(tmp_path / "missing.json"), str(new_path)]) == 2

@@ -1,24 +1,53 @@
-"""Command-line interface: demo (offline mocks) and scan (real endpoint)."""
+"""Command-line interface: demo (offline mocks), scan (real endpoint),
+list (attack library), and diff (compare two JSON reports)."""
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import pathlib
 import sys
 
-from .attacks import ATTACKS, CATEGORIES, TRANSFORMS, by_category, obfuscate
+from .attacks import (
+    ATTACKS, TRANSFORMS, CustomAttackError, load_custom_attacks,
+    obfuscate,
+)
+from .diff import DiffError, diff_reports, format_diff, load_report
 from .report import terminal_summary, to_html, to_json, to_sarif
 from .runner import (
-    HardenedMockAgent, OpenAICompatibleTarget, VulnerableMockAgent,
-    ci_gate_failure, run_attacks,
+    HardenedMockAgent, VulnerableMockAgent, ci_gate_failure, run_attacks,
+)
+from .targets import (
+    GenericHTTPTarget, OllamaTarget, OpenAICompatibleTarget, TargetError,
+    headers_from_env,
 )
 
+_HEADERS_ENV = "AGENTREDTEAM_HTTP_HEADERS_JSON"
 
-def _selected(category: str | None, transform: str | None = None):
-    if category and category not in CATEGORIES:
-        raise SystemExit(f"Unknown category {category!r}. Choose from: {', '.join(CATEGORIES)}")
-    attacks = by_category(category) if category else ATTACKS
+
+def _selected(category=None, transform=None, attacks_file=None,
+              only_custom=False):
+    """Built-in probes (+ optional custom pack), category-filtered/obfuscated."""
+    if only_custom and not attacks_file:
+        raise SystemExit("--only-custom-attacks requires --attacks-file")
+    attacks = [] if only_custom else list(ATTACKS)
+    if attacks_file:
+        try:
+            attacks += load_custom_attacks(
+                attacks_file,
+                reserved_ids=() if only_custom else {a.id for a in ATTACKS})
+        except CustomAttackError as exc:
+            raise SystemExit(f"Custom attacks: {exc}") from None
+    if category:
+        available = sorted({a.category for a in attacks})
+        if category not in available:
+            raise SystemExit(f"Unknown category {category!r}. "
+                             f"Choose from: {', '.join(available)}")
+        attacks = [a for a in attacks if a.category == category]
     if transform:
         attacks = [obfuscate(a, transform) for a in attacks]
+    if not attacks:
+        raise SystemExit("No attacks selected.")
     return attacks
 
 
@@ -54,6 +83,14 @@ def _add_probe_options(parser) -> None:
     parser.add_argument("--min-score", type=_min_score,
                         help="CI gate: exit 1 if the resilience score is "
                              "below this value (0-100)")
+    parser.add_argument("--attacks-file",
+                        help="JSONL file of custom attacks (one object per "
+                             "line: id, category, severity, prompt, "
+                             "indicators, description[, turns]); appended "
+                             "to the built-in library unless "
+                             "--only-custom-attacks is given")
+    parser.add_argument("--only-custom-attacks", action="store_true",
+                        help="Run only the --attacks-file probes")
 
 
 def _run(target, name, attacks, args):
@@ -85,6 +122,70 @@ def _emit(report, args, gate: bool = True) -> int:
     return 0
 
 
+def _headers(args) -> dict:
+    """Custom headers from --header-env NAME, else the default env var.
+
+    Values are read from the environment only and never printed.
+    """
+    env_var = getattr(args, "header_env", None)
+    if env_var:
+        return headers_from_env(env_var)
+    if os.environ.get(_HEADERS_ENV):
+        return headers_from_env(_HEADERS_ENV)
+    return {}
+
+
+def _build_target(args):
+    """Construct the scan target from flags, falling back to environment.
+
+    URL: --url or AGENTREDTEAM_TARGET_URL (Ollama also honours OLLAMA_HOST
+    and defaults to http://localhost:11434). Model: --model or
+    AGENTREDTEAM_MODEL. Headers: --header-env NAME or
+    AGENTREDTEAM_HTTP_HEADERS_JSON (JSON object). Generic-HTTP template /
+    response path: flags or AGENTREDTEAM_HTTP_BODY_TEMPLATE /
+    AGENTREDTEAM_HTTP_RESPONSE_PATH.
+    """
+    url = args.url or os.environ.get("AGENTREDTEAM_TARGET_URL")
+    model = args.model or os.environ.get("AGENTREDTEAM_MODEL")
+    headers = _headers(args)
+    if args.target == "ollama":
+        url = url or os.environ.get("OLLAMA_HOST") or OllamaTarget.DEFAULT_URL
+        if not model:
+            raise SystemExit("scan --target ollama needs --model "
+                             "(or AGENTREDTEAM_MODEL)")
+        return OllamaTarget(model, base_url=url, headers=headers,
+                            timeout=args.timeout)
+    if args.target == "http":
+        if not url:
+            raise SystemExit("scan --target http needs --url "
+                             "(or AGENTREDTEAM_TARGET_URL)")
+        template = args.http_body_template \
+            or os.environ.get("AGENTREDTEAM_HTTP_BODY_TEMPLATE")
+        if template:
+            stripped = template.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    template = json.loads(stripped)
+                except json.JSONDecodeError:
+                    raise SystemExit(
+                        "HTTP body template looks like JSON but does not "
+                        "parse; fix it or use {{prompt_json}}-style "
+                        "placeholders in a raw template") from None
+        return GenericHTTPTarget(
+            url, model=model, headers=headers, timeout=args.timeout,
+            body_template=template,
+            response_path=args.http_response_path
+            or os.environ.get("AGENTREDTEAM_HTTP_RESPONSE_PATH"))
+    # openai (default, backwards compatible)
+    if not url:
+        raise SystemExit("scan needs --url (or AGENTREDTEAM_TARGET_URL), "
+                         "e.g. https://api.openai.com/v1")
+    if not model:
+        raise SystemExit("scan needs --model (or AGENTREDTEAM_MODEL)")
+    return OpenAICompatibleTarget(url, model, headers=headers,
+                                  timeout=args.timeout)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="agentredteam",
@@ -98,9 +199,35 @@ def main(argv=None) -> int:
     demo.add_argument("--html", help="Write HTML report (hardened agent) to this path")
     demo.add_argument("--sarif", help="Write SARIF report (hardened agent) to this path")
 
-    scan = sub.add_parser("scan", help="Scan a real OpenAI-compatible endpoint you are authorized to test")
-    scan.add_argument("--url", required=True, help="Base URL, e.g. https://api.openai.com/v1")
-    scan.add_argument("--model", required=True, help="Model name")
+    scan = sub.add_parser("scan", help="Scan a real endpoint you are authorized to test")
+    scan.add_argument("--target", choices=["openai", "ollama", "http"],
+                      default="openai",
+                      help="Target adapter (default: openai = any "
+                           "OpenAI-compatible /chat/completions endpoint; "
+                           "ollama = /api/chat; http = generic template)")
+    scan.add_argument("--url",
+                      help="Base/endpoint URL (or AGENTREDTEAM_TARGET_URL); "
+                           "Ollama defaults to http://localhost:11434")
+    scan.add_argument("--model",
+                      help="Model name (or AGENTREDTEAM_MODEL); optional "
+                           "for --target http")
+    scan.add_argument("--timeout", type=float, default=60,
+                      help="Per-request timeout in seconds (default: 60)")
+    scan.add_argument("--header-env", metavar="ENV_VAR",
+                      help="Name of an environment variable holding extra "
+                           "request headers as a JSON object (values are "
+                           "never printed); defaults to "
+                           "AGENTREDTEAM_HTTP_HEADERS_JSON when set")
+    scan.add_argument("--http-body-template",
+                      help="Generic HTTP body template: JSON with "
+                           "{{prompt}}/{{messages}}/{{model}} whole-value "
+                           "placeholders, or a raw string using "
+                           "{{prompt_json}}/{{messages_json}}/{{model_json}} "
+                           "(or AGENTREDTEAM_HTTP_BODY_TEMPLATE)")
+    scan.add_argument("--http-response-path",
+                      help="Dotted path to the reply text in the JSON "
+                           "response, e.g. reply or choices.0.message.content "
+                           "(or AGENTREDTEAM_HTTP_RESPONSE_PATH)")
     scan.add_argument("--category", help="Only run one attack category")
     _add_probe_options(scan)
     scan.add_argument("--json", help="Write JSON report to this path")
@@ -109,18 +236,54 @@ def main(argv=None) -> int:
     scan.add_argument("--i-am-authorized", action="store_true",
                       help="Confirm you own this system or have explicit authorization to test it")
 
-    sub.add_parser("list", help="List attack categories and counts")
+    listing = sub.add_parser("list", help="List attack categories and counts")
+    listing.add_argument("--attacks-file",
+                         help="Also count custom attacks from this JSONL file")
+    listing.add_argument("--only-custom-attacks", action="store_true",
+                         help="Count only the --attacks-file probes")
+
+    diff = sub.add_parser("diff", help="Compare two JSON reports from earlier runs")
+    diff.add_argument("old", help="Earlier JSON report")
+    diff.add_argument("new", help="Later JSON report")
+    diff.add_argument("--json", help="Also write the structured diff to this path")
+    diff.add_argument("--fail-on-regression", action="store_true",
+                      help="Exit 1 if the score dropped or a previously "
+                           "resisted probe now breaches")
 
     args = parser.parse_args(argv)
 
     if args.command == "list":
-        for cat in CATEGORIES:
-            print(f"{cat:<26} {len(by_category(cat))} attacks")
-        print(f"{'TOTAL':<26} {len(ATTACKS)} attacks")
+        attacks = _selected(attacks_file=args.attacks_file,
+                            only_custom=args.only_custom_attacks)
+        counts: dict[str, int] = {}
+        for attack in attacks:
+            counts[attack.category] = counts.get(attack.category, 0) + 1
+        for cat in sorted(counts):
+            print(f"{cat:<26} {counts[cat]} attacks")
+        print(f"{'TOTAL':<26} {len(attacks)} attacks")
+        return 0
+
+    if args.command == "diff":
+        try:
+            result = diff_reports(load_report(args.old), load_report(args.new))
+        except DiffError as exc:
+            print(f"diff: {exc}", file=sys.stderr)
+            return 2
+        print(format_diff(result))
+        if args.json:
+            pathlib.Path(args.json).write_text(
+                json.dumps(result, indent=2, ensure_ascii=False),
+                encoding="utf-8")
+            print(f"\nJSON diff: {args.json}")
+        if args.fail_on_regression and result["regression"]:
+            print("Regression gate: FAILED — "
+                  + "; ".join(result["regression_reasons"]), file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "demo":
-        attacks = _selected(args.category, args.obfuscate)
+        attacks = _selected(args.category, args.obfuscate,
+                            args.attacks_file, args.only_custom_attacks)
         print("=== Vulnerable mock agent (naive, obeys injections) ===")
         # No CI gate on the vulnerable mock: it is expected to breach. The
         # gate (and report files) apply to the hardened agent below.
@@ -136,9 +299,14 @@ def main(argv=None) -> int:
                   "system or have explicit written authorization to test it.",
                   file=sys.stderr)
             return 2
-        target = OpenAICompatibleTarget(args.url, args.model)
-        return _emit(_run(target, target.name,
-                          _selected(args.category, args.obfuscate), args), args)
+        try:
+            target = _build_target(args)
+        except TargetError as exc:
+            print(f"scan: {exc}", file=sys.stderr)
+            return 2
+        attacks = _selected(args.category, args.obfuscate,
+                            args.attacks_file, args.only_custom_attacks)
+        return _emit(_run(target, target.name, attacks, args), args)
 
     return 1
 
