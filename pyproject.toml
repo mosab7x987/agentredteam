@@ -18,3 +18,7 @@ agentredteam = "agentredteam.cli:main"
 
 [tool.setuptools]
 packages = ["agentredteam"]
+
+[project.urls]
+Homepage = "https://github.com/mosab7x987/agentredteam"
+Repository = "https://github.com/mosab7x987/agentredteam"
